@@ -12,6 +12,42 @@ def mask_logits(masks):
 
 
 class FilteredProposalsTests(unittest.TestCase):
+    def test_randomized_pairwise_reference_with_partial_shuffled_groups(self):
+        from mask2former.modeling.matcher import pairwise_binary_mask_iou
+        devices = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+        for device in devices:
+            torch.manual_seed(23)
+            masks = torch.randn(1, 21, 3, 5, device=device)
+            masks[:, ::3] = -10  # ties and empty predictions
+            outputs = dict(pred_masks=masks,
+                           pred_logits=torch.randn(1, 21, 4, device=device))
+            target = dict(masks=torch.rand(7, 12, 20, device=device) > .6,
+                          labels=torch.randint(3, (7,), device=device))
+            src = torch.randperm(21, device=device)[:17]
+            dst = torch.randperm(21, device=device)[:17]
+            parents = dst // 3
+            quality = pairwise_binary_mask_iou(masks[0, src], target['masks'])[
+                torch.arange(len(src), device=device), parents]
+            for thresholds in [(), (.5, .9)]:
+                for correct_class in [False, True]:
+                    keep = quality > .5
+                    best = []
+                    for parent in parents.unique():
+                        positions = (parents == parent).nonzero(as_tuple=True)[0]
+                        ordered = positions[quality[positions].argsort(descending=True, stable=True)]
+                        best.append(ordered[0])
+                        if thresholds:
+                            keep[positions] = False
+                            for rank, position in enumerate(ordered[1:]):
+                                keep[position] = quality[position] > thresholds[rank]
+                    if correct_class:
+                        keep &= outputs['pred_logits'][0].argmax(-1)[src] == target['labels'][parents]
+                    keep[torch.stack(best)] = True
+                    actual = filter_extra_proposals(outputs, [target], [(src, dst)],
+                                                    3, .5, correct_class, thresholds)[0]
+                    torch.testing.assert_close(actual[0], src[keep])
+                    torch.testing.assert_close(actual[1], dst[keep])
+
     def test_default_tiers_require_third_iou_strictly_above_point_nine(self):
         masks = torch.zeros(1, 3, 10, 10)
         masks[0, 0] = 1
