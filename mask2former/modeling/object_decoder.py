@@ -86,6 +86,15 @@ class ObjectDecoder(nn.Module):
             dropout=0.0, batch_first=True,
         )
         self.layers = nn.TransformerDecoder(layer, num_layers=num_layers)
+        # TransformerDecoder deep-copies its prototype, including initial weights.
+        # Construct the remaining layers independently. Preserve the outer RNG
+        # stream so this fix does not change initialization of other modules.
+        with torch.random.fork_rng(devices=[]):
+            for index in range(1, num_layers):
+                self.layers.layers[index] = layer_type(
+                    d_model=hidden_dim, nhead=num_heads,
+                    dim_feedforward=dim_feedforward, dropout=0.0, batch_first=True,
+                )
         self.vocabulary_attention = nn.ModuleList([
             nn.MultiheadAttention(hidden_dim, num_heads, dropout=0.0, batch_first=True)
             for _ in range(num_layers)
