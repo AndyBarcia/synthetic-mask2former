@@ -220,10 +220,9 @@ class MaskFormer(nn.Module):
             object_rl_train_eof=cfg.MODEL.MASK_FORMER.OBJECT_RL_TRAIN_EOF,
         )
         criterion.standard_classification = standard
-        if use_object_decoder and cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT <= 0:
-            criterion.gt_dag_predictor = FrozenGTDAGPredictor(
-                "/home/andy.barcia/synthetic-mask2former/output/coco_pan_R50_bs16_100k_canvas_ar5_gt_dag_v2_20261128/gt_dag_v2_pred.pth"
-            )
+        gt_dag_path = getattr(cfg.MODEL.MASK_FORMER, "OBJECT_GT_DAG_PATH", "")
+        if use_object_decoder and cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT <= 0 and gt_dag_path:
+            criterion.gt_dag_predictor = FrozenGTDAGPredictor(gt_dag_path)
         if cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT > 0:
             if not use_object_decoder:
                 raise ValueError("Sequence judge requires the object decoder")
