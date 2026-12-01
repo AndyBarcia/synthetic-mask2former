@@ -1,5 +1,6 @@
 """5-layer pre-norm vocab-only CanvasAwareObjectDecoder + GT-Imputed DAG v2 supervision."""
 
+import math
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -164,6 +165,7 @@ class CanvasAwareObjectDecoder(nn.Module):
         eof_threshold=0.5,
         collapse_masks=False,
         collapse_iou_threshold=0.8,
+        expected_num_objects=10.0,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -182,7 +184,9 @@ class CanvasAwareObjectDecoder(nn.Module):
         self.bos = nn.Parameter(torch.randn(hidden_dim) * 0.02)
         self.eof_in = nn.Parameter(torch.randn(hidden_dim) * 0.02)
         self.eof_out = nn.Parameter(torch.randn(hidden_dim) * 0.02)
-        self.eof_bias = nn.Parameter(torch.tensor(2.3))
+        self.eof_bias = nn.Parameter(
+            torch.tensor(math.log(max(num_queries, 1) / max(float(expected_num_objects), 1e-3)))
+        )
 
         # Independent pre-norm TransformerDecoderLayers (no deep-copy init bug)
         self.layers = nn.ModuleList([
