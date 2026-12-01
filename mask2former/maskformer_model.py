@@ -16,8 +16,10 @@ from detectron2.utils.memory import retry_if_cuda_oom
 from .modeling.criterion import SetCriterion
 from .modeling.matcher import HungarianMatcher
 from .modeling.object_decoder import ObjectDecoder
+from .modeling.canvas_object_decoder import CanvasAwareObjectDecoder, FrozenGTDAGPredictor
+from .modeling.sequence_judge import SequenceJudge
 from .modeling.deferred_masks import DeferredMaskProposals, render_selected_masks
-from .modeling.panoptic_paint import paint_panoptic_masks
+from .modeling.panoptic_paint import paint_panoptic_masks, score_panoptic_masks
 
 
 @META_ARCH_REGISTRY.register()
@@ -80,6 +82,14 @@ class MaskFormer(nn.Module):
         self.sem_seg_head = sem_seg_head
         self.criterion = criterion
         self.object_rl_only = object_rl_only
+        self.kernel_only_rl = getattr(criterion, "kernel_only_rl", False)
+        if self.kernel_only_rl:
+            self.requires_grad_(False)
+            self.criterion.mask_kernel.requires_grad_(True)
+        self.sequence_judge_only = getattr(criterion, "sequence_judge_only", False)
+        if self.sequence_judge_only:
+            self.requires_grad_(False)
+            self.criterion.sequence_judge.requires_grad_(True)
         self.inference_mask_optimization = inference_mask_optimization
         if object_rl_only:
             if criterion.object_decoder is None or criterion.object_rl_weight <= 0:
@@ -156,11 +166,17 @@ class MaskFormer(nn.Module):
             if cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0:
                 weight_dict["loss_object_rl"] = cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT
 
+        if cfg.MODEL.MASK_FORMER.OBJECT_PRETRAIN_LOSS not in ("softmax", "bce_iou"):
+            raise ValueError("OBJECT_PRETRAIN_LOSS must be softmax or bce_iou")
+        if cfg.MODEL.MASK_FORMER.OBJECT_PRETRAIN_LOSS == "bce_iou":
+            if cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0 or cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT > 0:
+                raise ValueError("BCE IoU pretraining currently requires RL and judge losses disabled")
+            weight_dict["loss_object_eof"] = 1.0
         if deep_supervision:
             dec_layers = cfg.MODEL.MASK_FORMER.DEC_LAYERS
             aux_weight_dict = {}
             for i in range(dec_layers - 1):
-                aux_weight_dict.update({k + f"_{i}": v for k, v in weight_dict.items() if k not in ("loss_object_decoder", "loss_object_rl")})
+                aux_weight_dict.update({k + f"_{i}": v for k, v in weight_dict.items() if k not in ("loss_object_decoder", "loss_object_rl", "loss_object_eof")})
             weight_dict.update(aux_weight_dict)
 
         losses = ["labels", "masks"] if standard else ["labels", "masks", "query_bias"]
@@ -182,7 +198,7 @@ class MaskFormer(nn.Module):
                 MetadataCatalog.get(cfg.DATASETS.TRAIN[0]),
                 "thing_dataset_id_to_contiguous_id", {},
             ).values(),
-            object_decoder=ObjectDecoder(
+            object_decoder=CanvasAwareObjectDecoder(
                 cfg.MODEL.SEM_SEG_HEAD.MASK_DIM,
                 cfg.MODEL.MASK_FORMER.HIDDEN_DIM,
                 cfg.MODEL.MASK_FORMER.NUM_OBJECT_QUERIES,
@@ -190,12 +206,9 @@ class MaskFormer(nn.Module):
                 cfg.MODEL.MASK_FORMER.NHEADS,
                 cfg.MODEL.MASK_FORMER.DIM_FEEDFORWARD,
                 cfg.MODEL.MASK_FORMER.OBJECT_DEC_MASK_IOU_THRESHOLD,
-                cfg.MODEL.MASK_FORMER.OBJECT_DEC_PREFIX_TREE_BRANCHES,
                 eof_threshold=cfg.MODEL.MASK_FORMER.OBJECT_DEC_EOF_THRESHOLD,
                 collapse_masks=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_MASKS,
                 collapse_iou_threshold=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_IOU_THRESHOLD,
-                position_encoding=cfg.MODEL.MASK_FORMER.OBJECT_DEC_POSITION_ENCODING,
-                rope=cfg.MODEL.MASK_FORMER.OBJECT_DEC_ROPE,
             ) if use_object_decoder else None,
             object_rl_weight=cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT,
             object_rl_max_steps=cfg.MODEL.MASK_FORMER.OBJECT_RL_MAX_STEPS,
@@ -207,47 +220,61 @@ class MaskFormer(nn.Module):
             object_rl_train_eof=cfg.MODEL.MASK_FORMER.OBJECT_RL_TRAIN_EOF,
         )
         criterion.standard_classification = standard
-        criterion.proposals_per_gt = cfg.MODEL.MASK_FORMER.PROPOSALS_PER_GT
-        criterion.dynamic_assignment = cfg.MODEL.MASK_FORMER.PROPOSAL_ASSIGNMENT == "dynamic_k"
-        criterion.extra_proposal_min_iou = cfg.MODEL.MASK_FORMER.EXTRA_PROPOSAL_MIN_IOU
-        criterion.extra_proposal_require_correct_class = cfg.MODEL.MASK_FORMER.EXTRA_PROPOSAL_REQUIRE_CORRECT_CLASS
-        criterion.extra_proposal_iou_thresholds = tuple(cfg.MODEL.MASK_FORMER.EXTRA_PROPOSAL_IOU_THRESHOLDS)
-        thresholds = criterion.extra_proposal_iou_thresholds
-        if thresholds and (
-                criterion.extra_proposal_min_iou < 0
-                or len(thresholds) != criterion.proposals_per_gt - 1
-                or any(not 0 <= value <= 1 for value in thresholds)
-                or list(thresholds) != sorted(thresholds)):
-            raise ValueError("EXTRA_PROPOSAL_IOU_THRESHOLDS requires enabled fixed-k filtering and one nondecreasing [0,1] threshold per extra proposal")
-        if criterion.extra_proposal_require_correct_class and criterion.extra_proposal_min_iou < 0:
-            raise ValueError("Correct-class filtering requires EXTRA_PROPOSAL_MIN_IOU enabled")
-        if not (criterion.extra_proposal_min_iou == -1.0 or
-                0.0 <= criterion.extra_proposal_min_iou <= 1.0):
-            raise ValueError("EXTRA_PROPOSAL_MIN_IOU must be -1 (disabled) or in [0, 1]")
-        if criterion.extra_proposal_min_iou >= 0 and (
-                criterion.dynamic_assignment or criterion.proposals_per_gt <= 1):
-            raise ValueError("Extra-proposal filtering requires fixed-k Hungarian with PROPOSALS_PER_GT>1")
-        if cfg.MODEL.MASK_FORMER.PROPOSAL_ASSIGNMENT not in {"hungarian", "dynamic_k"}:
-            raise ValueError("PROPOSAL_ASSIGNMENT must be hungarian or dynamic_k")
-        matcher.proposal_assignment = cfg.MODEL.MASK_FORMER.PROPOSAL_ASSIGNMENT
-        matcher.dynamic_k_topk = cfg.MODEL.MASK_FORMER.DYNAMIC_K_TOPK
-        if matcher.dynamic_k_topk < 1:
-            raise ValueError("DYNAMIC_K_TOPK must be positive")
-        if criterion.dynamic_assignment and criterion.proposals_per_gt != 1:
-            raise ValueError("Dynamic assignment uses original targets; set PROPOSALS_PER_GT=1")
+        if use_object_decoder and cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT <= 0:
+            criterion.gt_dag_predictor = FrozenGTDAGPredictor(
+                "/home/andy.barcia/synthetic-mask2former/output/coco_pan_R50_bs16_100k_canvas_ar5_gt_dag_v2_20261128/gt_dag_v2_pred.pth"
+            )
+        if cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT > 0:
+            if not use_object_decoder:
+                raise ValueError("Sequence judge requires the object decoder")
+            criterion.sequence_judge = SequenceJudge(
+                cfg.MODEL.SEM_SEG_HEAD.MASK_DIM, cfg.MODEL.SEM_SEG_HEAD.NUM_CLASSES,
+                cfg.MODEL.MASK_FORMER.HIDDEN_DIM, cfg.MODEL.MASK_FORMER.NHEADS,
+                cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_LAYERS,
+                image_attention=cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_IMAGE_ATTENTION)
+            criterion.weight_dict["loss_sequence_judge"] = cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT
+        criterion.kernel_only_rl = cfg.MODEL.MASK_FORMER.KERNEL_ONLY_RL
+        if criterion.kernel_only_rl:
+            from .modeling.learned_mask_kernel import LearnedMaskKernel
+            if (not use_object_decoder or cfg.MODEL.MASK_FORMER.OBJECT_PRETRAIN_LOSS != "softmax"
+                    or cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0
+                    or cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT > 0
+                    or cfg.MODEL.MASK_FORMER.HYBRID_SELECTED_PANOPTIC_SUPERVISION):
+                raise ValueError("Kernel-only RL requires a softmax decoder and other training objectives disabled")
+            criterion.mask_kernel = LearnedMaskKernel(cfg.MODEL.SEM_SEG_HEAD.MASK_DIM,
+                                                     min_iou=cfg.MODEL.MASK_FORMER.KERNEL_MIN_IOU,
+                                                     initialization=cfg.MODEL.MASK_FORMER.KERNEL_INITIALIZATION,
+                                                     group_iou=cfg.MODEL.MASK_FORMER.KERNEL_GROUP_IOU)
+        criterion.object_bce_class_aware = cfg.MODEL.MASK_FORMER.OBJECT_BCE_CLASS_AWARE
+        criterion.object_pretrain_loss = cfg.MODEL.MASK_FORMER.OBJECT_PRETRAIN_LOSS
+        criterion.sequence_judge_only = cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_ONLY
+        if criterion.sequence_judge_only and not hasattr(criterion, "sequence_judge"):
+            raise ValueError("Judge-only training requires an enabled sequence judge")
+        temperature = cfg.MODEL.MASK_FORMER.TEST.EMBEDDING_MBR_TEMPERATURE
+        if temperature < 0:
+            raise ValueError("EMBEDDING_MBR_TEMPERATURE must be nonnegative")
+        criterion.embedding_mbr_temperature = temperature or None
+        criterion.group_iou_threshold = (cfg.MODEL.MASK_FORMER.TEST.GROUP_MASK_IOU_THRESHOLD
+                                        if cfg.MODEL.MASK_FORMER.TEST.GROUP_MASK_PROBABILITIES else None)
+        if criterion.group_iou_threshold is not None and not 0 <= criterion.group_iou_threshold <= 1:
+            raise ValueError("GROUP_MASK_IOU_THRESHOLD must be between zero and one")
+        nucleus_p = cfg.MODEL.MASK_FORMER.TEST.NUCLEUS_P
+        if not 0 <= nucleus_p <= 1:
+            raise ValueError("NUCLEUS_P must be between zero and one; zero disables sampling")
+        criterion.nucleus_p = nucleus_p or None
+        threshold = cfg.MODEL.MASK_FORMER.TEST.EOF_PROBABILITY_THRESHOLD
+        if threshold != -1 and not 0 <= threshold <= 1:
+            raise ValueError("EOF_PROBABILITY_THRESHOLD must be -1 or between zero and one")
+        criterion.eof_probability_threshold = None if threshold == -1 else threshold
+        criterion.judge_include_greedy = cfg.MODEL.MASK_FORMER.TEST.JUDGE_INCLUDE_GREEDY
+        criterion.judge_num_samples = cfg.MODEL.MASK_FORMER.TEST.JUDGE_NUM_SAMPLES
+        if criterion.judge_num_samples < 0:
+            raise ValueError("JUDGE_NUM_SAMPLES must be nonnegative")
+        if criterion.judge_num_samples and not hasattr(criterion, "sequence_judge"):
+            raise ValueError("Judge reranking requires an enabled sequence judge")
         criterion.object_pretrain_best_of_k = cfg.MODEL.MASK_FORMER.OBJECT_PRETRAIN_BEST_OF_K
         if criterion.object_pretrain_best_of_k < 0:
             raise ValueError("OBJECT_PRETRAIN_BEST_OF_K must be nonnegative")
-        if criterion.proposals_per_gt < 1:
-            raise ValueError("PROPOSALS_PER_GT must be positive")
-        if (criterion.proposals_per_gt > 1 or criterion.dynamic_assignment) and (
-                not standard or not use_object_decoder
-                or cfg.MODEL.MASK_FORMER.FUSED_THING_MASKS
-                or criterion.object_pretrain_best_of_k < 1
-                or cfg.MODEL.MASK_FORMER.HYBRID_SELECTED_PANOPTIC_SUPERVISION
-                or (cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0
-                    and not cfg.MODEL.MASK_FORMER.OBJECT_RL_ONLY)):
-            raise ValueError("Multiple proposals require standard classification, no fused targets, best-of-K teachers, and supervised or decoder-only RL")
         criterion.hybrid_selected_panoptic_supervision = cfg.MODEL.MASK_FORMER.HYBRID_SELECTED_PANOPTIC_SUPERVISION
         if criterion.hybrid_selected_panoptic_supervision and (
             cfg.MODEL.MASK_FORMER.OBJECT_RL_ONLY
@@ -256,10 +283,20 @@ class MaskFormer(nn.Module):
             or cfg.MODEL.MASK_FORMER.OBJECT_RL_OBJECTIVE != "policy_gradient"
         ):
             raise ValueError("Selected panoptic supervision requires hybrid policy-gradient RL with EOF")
+        criterion.object_rl_pixel_assignment = cfg.MODEL.MASK_FORMER.OBJECT_RL_PIXEL_ASSIGNMENT
+        if criterion.object_rl_pixel_assignment not in ("paint", "score"):
+            raise ValueError("OBJECT_RL_PIXEL_ASSIGNMENT must be paint or score")
+        criterion.object_rl_overlap_threshold = cfg.MODEL.MASK_FORMER.TEST.OVERLAP_THRESHOLD
         criterion.object_rl_detach_inputs = cfg.MODEL.MASK_FORMER.OBJECT_RL_ONLY
         for module in sem_seg_head.modules():
             if hasattr(module, "detach_predicted_masks"):
                 module.detach_predicted_masks = not (cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0 and not cfg.MODEL.MASK_FORMER.OBJECT_RL_ONLY)
+        criterion.panoptic_pixel_assignment = cfg.MODEL.MASK_FORMER.TEST.PANOPTIC_PIXEL_ASSIGNMENT
+        if criterion.panoptic_pixel_assignment not in ("paint", "score"):
+            raise ValueError("PANOPTIC_PIXEL_ASSIGNMENT must be paint or score")
+        criterion.panoptic_min_retained_area = cfg.MODEL.MASK_FORMER.TEST.PANOPTIC_MIN_RETAINED_AREA
+        if not 0 <= criterion.panoptic_min_retained_area <= 1:
+            raise ValueError("PANOPTIC_MIN_RETAINED_AREA must be in [0, 1]")
         criterion.object_rl_paint_order = cfg.MODEL.MASK_FORMER.TEST.PANOPTIC_PAINT_ORDER
 
         return {
@@ -326,12 +363,15 @@ class MaskFormer(nn.Module):
         supports_optimization = hasattr(predictor, "inference_mask_optimization")
         efficient = (not self.training and self.inference_mask_optimization
                      and supports_optimization and predictor.inference_mask_optimization)
-        deferred = efficient and self.criterion.object_decoder is not None and not self.instance_on
+        deferred = (efficient and self.criterion.object_decoder is not None and not self.instance_on
+                    and not self.criterion.judge_num_samples and not self.kernel_only_rl)
         head_options = (dict(optimize_inference=efficient, defer_mask_predictions=deferred)
                         if supports_optimization else {})
-        if self.training and self.object_rl_only:
+        if self.training and (self.object_rl_only or self.sequence_judge_only or self.kernel_only_rl):
             self.backbone.eval()
             self.sem_seg_head.eval()
+            if self.sequence_judge_only or self.kernel_only_rl:
+                self.criterion.object_decoder.eval()
             with torch.no_grad():
                 features = self.backbone(images.tensor)
                 outputs = self.sem_seg_head(features, **head_options)
@@ -347,7 +387,14 @@ class MaskFormer(nn.Module):
             else:
                 targets = None
 
-            if targets is not None and not self.object_rl_only and not self.criterion.standard_classification:
+            if self.kernel_only_rl:
+                return self.criterion.loss_mask_kernel_rl(outputs, targets)
+
+            if self.sequence_judge_only:
+                return self.criterion.loss_frozen_sequence_judge(outputs, targets)
+
+            if (targets is not None and not self.object_rl_only
+                    and not getattr(self.criterion, "standard_classification", False)):
                 gt_query_bias_logits = [
                     self.sem_seg_head.predictor.query_bias_embed(features, target["masks"])
                     for features, target in zip(outputs["query_bias_features"], targets)
@@ -371,18 +418,34 @@ class MaskFormer(nn.Module):
             mask_cls_results = outputs["pred_logits"]
             mask_pred_results = outputs["pred_masks"]
             query_bias_results = outputs["query_bias_logits"].sigmoid()
-            if self.criterion.standard_classification:
+            if getattr(self.criterion, "standard_classification", False):
                 query_bias_results = 1 - outputs["pred_logits"].softmax(-1)[..., -1]
+            kernel_options = {}
+            if self.kernel_only_rl:
+                kernel_options["similarity_kernel"] = self.criterion.mask_kernel(
+                    outputs["mask_embeddings"], outputs["pred_logits"], outputs["pred_masks"])
             generated_objects = (
                 self.criterion.object_decoder.generate(
                     outputs["mask_embeddings"], outputs["object_decoder_image_features"],
                     outputs["pred_masks"], outputs["object_decoder_image_sizes"],
                     query_classes=outputs["pred_logits"][..., :-1].argmax(-1),
+                    pred_logits=outputs["pred_logits"],
+                    **kernel_options,
+                    **({"nucleus_p": self.criterion.nucleus_p} if self.criterion.nucleus_p is not None else {}),
                     **({"image_regions": outputs["object_decoder_image_regions"]} if deferred else {}),
+                    **({"embedding_mbr_temperature": self.criterion.embedding_mbr_temperature}
+                       if self.criterion.embedding_mbr_temperature is not None else {}),
+                    **({"group_iou_threshold": self.criterion.group_iou_threshold}
+                       if self.criterion.group_iou_threshold is not None else {}),
+                    **({"eof_probability_threshold": self.criterion.eof_probability_threshold}
+                       if self.criterion.eof_probability_threshold is not None else {}),
                 )
-                if self.criterion.object_decoder is not None
+                if self.criterion.object_decoder is not None and not self.criterion.judge_num_samples
                 else [(None, None, None)] * len(batched_inputs)
             )
+            if self.criterion.judge_num_samples:
+                from .modeling.judge_inference import sample_and_rank_sequences
+                generated_objects = sample_and_rank_sequences(self.criterion, outputs)
             padded_size = images.tensor.shape[-2:]
             if deferred:
                 mask_embeddings, mask_features = outputs["mask_embeddings"], outputs["mask_features"]
@@ -505,7 +568,7 @@ class MaskFormer(nn.Module):
         return semseg
 
     def panoptic_batch_inference(self, inputs, *, ordered=False):
-        masks, labels = [], []
+        masks, labels, pixel_scores = [], [], []
         for mask_cls, mask_pred, query_bias, object_order in inputs:
             if object_order is None:
                 class_scores, categories = F.softmax(mask_cls[..., :-1], dim=-1).max(-1)
@@ -514,6 +577,8 @@ class MaskFormer(nn.Module):
                 object_order = kept[torch.argsort(scores[kept], descending=True)]
             else:
                 categories = mask_cls[..., :-1].argmax(-1)
+            foreground_scores = mask_cls.softmax(-1)[..., :-1].max(-1).values
+            pixel_scores.append(foreground_scores if ordered else foreground_scores[object_order])
             masks.append(mask_pred if ordered else mask_pred[object_order])
             labels.append(categories if ordered else categories[object_order])
         masks = torch.nn.utils.rnn.pad_sequence(masks, batch_first=True, padding_value=-torch.inf)
@@ -523,8 +588,14 @@ class MaskFormer(nn.Module):
         thing_ids = set(self.metadata.thing_dataset_id_to_contiguous_id.values())
         isthing = torch.tensor([category in thing_ids for category in range(inputs[0][0].shape[-1] - 1)],
                                device=masks.device, dtype=torch.bool)
-        maps, classes = paint_panoptic_masks(masks, labels_padded, valid, isthing,
-                                            reverse=self.panoptic_paint_order == "reverse")
+        if getattr(self.criterion, "panoptic_pixel_assignment", "paint") == "score":
+            scores = torch.nn.utils.rnn.pad_sequence(pixel_scores, batch_first=True, padding_value=0.)
+            maps, classes = score_panoptic_masks(masks, labels_padded, valid, isthing,
+                                                scores, self.overlap_threshold)
+        else:
+            maps, classes = paint_panoptic_masks(masks, labels_padded, valid, isthing,
+                                                reverse=self.panoptic_paint_order == "reverse",
+                                                min_retained_area=getattr(self.criterion, "panoptic_min_retained_area", 0.0))
         # One small transfer for the legacy segments_info dictionaries; the
         # evaluator consumes the class tensors directly without uploading them.
         class_rows = classes.tolist()

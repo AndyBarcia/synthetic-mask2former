@@ -1,4 +1,4 @@
-# Default COCO R50: 100k supervised iterations followed by 20k decoder RL.
+# Default COCO R50: 100k hybrid training (Mask2Former supervised + 5L CanvasAwareObjectDecoder batch_pq K=4 RLOO).
 _BASE_: Base-COCO-PanopticSegmentation.yaml
 MODEL:
   META_ARCHITECTURE: MaskFormer
@@ -65,7 +65,8 @@ MODEL:
     OBJECT_RL_TRAIN_EOF: true
     OBJECT_RL_REWARD_SIZE: 0
     OBJECT_RL_ONLY: false
-    OBJECT_RL_WEIGHT: 0.0
+    OBJECT_RL_WEIGHT: 1.0
+    OBJECT_PRETRAIN_BEST_OF_K: 0
 SOLVER:
   IMS_PER_BATCH: 16
   CHECKPOINT_PERIOD: 5000
@@ -77,11 +78,12 @@ SOLVER:
   - 95000
   WARMUP_ITERS: 0
 TRAINING:
-  MODE: supervised_then_rl
+  MODE: hybrid
   RL:
-    MAX_ITER: 20000
-    BASE_LR: 0.00001
-    STEPS: [16000, 19000]
+    WEIGHT: 1.0
+    MAX_ITER: 100000
+    BASE_LR: 0.0001
+    STEPS: [80000, 95000]
     WARMUP_ITERS: 0
 INPUT:
   IMAGE_SIZE: 512
@@ -89,4 +91,4 @@ INPUT:
   MIN_SIZE_TEST: 512
 TEST:
   EVAL_PERIOD: 5000
-OUTPUT_DIR: output/coco_pan_R50_bs16_100kpre_20krl_batch_pq
+OUTPUT_DIR: output/coco_pan_R50_bs16_100k_hybrid_batch_pq
