@@ -636,13 +636,17 @@ class CanvasAwareObjectDecoder(nn.Module):
 
     def batch_pq_rl_loss(self, outputs, targets, criterion, k=4, max_steps=30, detach_inputs=False):
         """Batched KV-cached RLOO with distributed batch_pq counterfactual rewards."""
+        with torch.amp.autocast("cuda", enabled=False):
+            return self._batch_pq_rl_loss_fp32(outputs, targets, criterion, k=k, max_steps=max_steps, detach_inputs=detach_inputs)
+
+    def _batch_pq_rl_loss_fp32(self, outputs, targets, criterion, k=4, max_steps=30, detach_inputs=False):
         from .criterion import batch_pq_counterfactual_rewards, rloo_self_critical_loss
         from ..utils.rl_logging import record_rl_diagnostics, record_batch_pq_diagnostics
 
         device = outputs["mask_embeddings"].device
-        mask_embeddings = outputs["mask_embeddings"].detach() if detach_inputs else outputs["mask_embeddings"]
-        pred_logits = outputs["pred_logits"]
-        pred_masks = outputs["pred_masks"]
+        mask_embeddings = (outputs["mask_embeddings"].detach() if detach_inputs else outputs["mask_embeddings"]).float()
+        pred_logits = outputs["pred_logits"].float()
+        pred_masks = outputs["pred_masks"].float()
         B, Q = mask_embeddings.shape[:2]
 
         x_all, m64_all, area64_all = self._build_query_features(mask_embeddings, pred_logits, pred_masks)
