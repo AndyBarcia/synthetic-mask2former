@@ -7,6 +7,94 @@ from torch.nn import functional as F
 from .mask_groups import mask_compatibility, group_logits, SampledTrajectory
 
 
+def nucleus_next_token(logits, p):
+    """Sample the smallest descending-probability prefix with mass at least p."""
+    if not 0 < p <= 1:
+        raise ValueError("Nucleus p must be in (0, 1]")
+    sorted_logits, indices = logits.float().sort(dim=-1, descending=True, stable=True)
+    probabilities = sorted_logits.softmax(-1)
+    # Keep the token that first reaches p, including when it overshoots p.
+    removed = probabilities.cumsum(-1) - probabilities >= p
+    removed[..., 0] = False
+    sampled = torch.distributions.Categorical(
+        logits=sorted_logits.masked_fill(removed, -torch.inf)).sample()
+    return indices.gather(-1, sampled.unsqueeze(-1)).squeeze(-1)
+
+
+def greedy_next_token(logits, eof_probability_threshold=None):
+    """Choose a mask unless EOF strictly exceeds its probability threshold.
+
+    Logits must already mask unavailable queries. With no legal mask, EOF is
+    mandatory. None preserves the original joint mask/EOF argmax behavior.
+    """
+    if eof_probability_threshold is None:
+        return logits.argmax(-1)
+    if not 0 <= eof_probability_threshold <= 1:
+        raise ValueError('EOF probability threshold must be between zero and one')
+    mask = logits[..., :-1].argmax(-1)
+    stop = logits.float().softmax(-1)[..., -1] > eof_probability_threshold
+    stop |= ~torch.isfinite(logits[..., :-1]).any(-1)
+    return torch.where(stop, logits.shape[-1] - 1, mask)
+
+
+@torch.no_grad()
+def mask_iou_groups(mask_logits, threshold=0.8):
+    """Connected components of the class-agnostic IoU graph; empty masks stay separate."""
+    if not 0 <= threshold <= 1:
+        raise ValueError('Grouping IoU threshold must be between zero and one')
+    masks = (mask_logits.flatten(2) > 0).float()
+    intersection = masks @ masks.transpose(1, 2)
+    area = masks.sum(-1)
+    union = area[:, :, None] + area[:, None, :] - intersection
+    adjacent = (intersection / union.clamp_min(1) >= threshold) & (union > 0)
+    identity = torch.eye(masks.shape[1], device=masks.device, dtype=torch.bool)
+    adjacent |= identity
+    labels = torch.arange(masks.shape[1], device=masks.device)[None].expand(masks.shape[0], -1)
+    for _ in range(masks.shape[1]):
+        updated = labels[:, None, :].expand_as(adjacent).masked_fill(~adjacent, masks.shape[1]).amin(-1)
+        if torch.equal(labels, updated):
+            break
+        labels = updated
+    return labels
+
+
+def grouped_action_logits(logits, groups):
+    """Sum mask probability mass using stable log-sum-exp; EOF stays separate."""
+    mask_logits = logits[..., :-1].float()
+    maxima = torch.full_like(mask_logits, -torch.inf).scatter_reduce(
+        1, groups, mask_logits, reduce='amax', include_self=True)
+    shifted = mask_logits - maxima.gather(1, groups)
+    terms = torch.where(torch.isfinite(mask_logits), shifted.exp(), 0.)
+    sums = torch.zeros_like(mask_logits).scatter_add(1, groups, terms)
+    merged = maxima + sums.clamp_min(torch.finfo(sums.dtype).tiny).log()
+    return torch.cat((merged, logits[..., -1:].float()), -1)
+
+
+@torch.no_grad()
+def embedding_agreement_kernel(embeddings, temperature):
+    if temperature <= 0:
+        raise ValueError('Embedding MBR temperature must be positive')
+    normalized = F.normalize(embeddings.float(), dim=-1)
+    cosine = (normalized @ normalized.transpose(1, 2)).clamp(-1, 1)
+    kernel = ((cosine - 1) / temperature).exp()
+    kernel.diagonal(dim1=-2, dim2=-1).fill_(1.)
+    return kernel
+
+
+def embedding_mbr_next_token(logits, kernel, eof_probability_threshold=None):
+    """Expected mask agreement; EOF has self-utility only, with no renormalization."""
+    probabilities = logits.float().softmax(-1)
+    utilities = (kernel @ probabilities[:, :-1, None]).squeeze(-1)
+    available = torch.isfinite(logits[:, :-1])
+    utilities = utilities.masked_fill(~available, -torch.inf)
+    best_utility, mask = utilities.max(-1)
+    stop = (probabilities[:, -1] > best_utility if eof_probability_threshold is None
+            else probabilities[:, -1] > eof_probability_threshold)
+    stop |= ~available.any(-1)
+    # Match ordinary argmax's mask preference on a mask/EOF tie.
+    return torch.where(stop, logits.shape[-1] - 1, mask)
+
+
 def apply_rotary_positions(x, positions):
     """Rotate adjacent head-dimension pairs; x has shape [B, H, T, D]."""
     frequency = 10000.0 ** (-torch.arange(0, x.shape[-1], 2, device=x.device).float() / x.shape[-1])
@@ -50,7 +138,7 @@ class ObjectDecoder(nn.Module):
     def __init__(self, mask_dim, hidden_dim, num_queries, num_layers, num_heads,
                  dim_feedforward, mask_iou_threshold=0.8, prefix_tree_branches=4,
                  position_encoding=False, rope=False, eof_threshold=.5,
-                 collapse_masks=False, collapse_iou_threshold=.8):
+                 collapse_masks=False, collapse_iou_threshold=.8, independent_eof=False):
         super().__init__()
         if not 0 <= mask_iou_threshold <= 1:
             raise ValueError("mask_iou_threshold must be between 0 and 1")
@@ -58,6 +146,9 @@ class ObjectDecoder(nn.Module):
             raise ValueError("prefix_tree_branches must be positive")
         self.prefix_tree_branches = prefix_tree_branches
         self.num_queries = num_queries
+        self.independent_eof = independent_eof
+        if independent_eof:
+            self.eof_head = nn.Linear(hidden_dim, 1)
         self.num_heads = num_heads
         if not 0 <= eof_threshold < 1:
             raise ValueError("EOF threshold must be in [0, 1); zero restores argmax")
@@ -226,7 +317,7 @@ class ObjectDecoder(nn.Module):
             )
         vocabulary_mask = self._vocabulary_mask(vocabulary_exclusions, previous_tokens, ancestors)
         vocabulary_mask = vocabulary_mask[:, None].expand(-1, self.num_heads, -1, -1).reshape(
-            mask_tokens.shape[0] * self.num_heads, steps, self.num_queries + 1
+            mask_tokens.shape[0] * self.num_heads, steps, mask_tokens.shape[1] + 1
         )
         decoded = previous
         for layer_index, layer in enumerate(self.layers.layers):
@@ -253,7 +344,10 @@ class ObjectDecoder(nn.Module):
         output_vocabulary = torch.cat((
             output_mask_tokens, self.eof.expand(output_mask_tokens.shape[0], 1, -1),
         ), dim=1)
-        return torch.matmul(decoded, output_vocabulary.transpose(1, 2)) * self.scale
+        logits = torch.matmul(decoded, output_vocabulary.transpose(1, 2)) * self.scale
+        if self.independent_eof:
+            logits = torch.cat((logits[..., :-1], self.eof_head(decoded)), -1)
+        return logits
 
     @staticmethod
     def _attention_heads(tensor, num_heads):
@@ -310,7 +404,7 @@ class ObjectDecoder(nn.Module):
             "regions": regions,
             "exclusions": exclusions,
             "covered": [region.new_zeros(batch_size, region.shape[-1] + 1) for region in regions],
-            "blocked": exclusions.new_zeros(batch_size, self.num_queries + 1),
+            "blocked": exclusions.new_zeros(batch_size, mask_embeddings.shape[1] + 1),
             "max_steps": max_steps,
             "step": 0,
         }
@@ -325,8 +419,9 @@ class ObjectDecoder(nn.Module):
         vocabulary = cache["vocabulary"]
         batch_size, _, width = vocabulary.shape
         rows = torch.arange(batch_size, device=previous_token.device)
-        valid = (previous_token >= 0) & (previous_token < self.num_queries)
-        query_index = previous_token.clamp(0, self.num_queries - 1)
+        num_queries = vocabulary.shape[1] - 1
+        valid = (previous_token >= 0) & (previous_token < num_queries)
+        query_index = previous_token.clamp(0, num_queries - 1)
         cache["blocked"][:, :-1] |= cache["exclusions"][rows, query_index] & valid[:, None]
         for covered, regions in zip(cache["covered"], cache["regions"]):
             covered[:, :-1] |= regions[rows, query_index] & valid[:, None]
@@ -364,7 +459,11 @@ class ObjectDecoder(nn.Module):
                                                      cache["vocabulary_kv"][index], cache["blocked"])
             decoded = self.vocabulary_norm[index](decoded + attended)
         cache["step"] += 1
-        return (self.norm(decoded) @ cache["output_vocabulary"].transpose(1, 2))[:, 0] * self.scale
+        decoded = self.norm(decoded)
+        logits = (decoded @ cache["output_vocabulary"].transpose(1, 2)) * self.scale
+        if self.independent_eof:
+            logits = torch.cat((logits[..., :-1], self.eof_head(decoded)), -1)
+        return logits[:, 0]
 
     def _rollout_cache(self, use_cache, mask_embeddings, image_features, regions,
                        exclusions, max_steps):
@@ -384,17 +483,37 @@ class ObjectDecoder(nn.Module):
             return logits.argmax(-1)
         stop = logits.float().softmax(-1)[..., -1] > threshold
         mask = logits[..., :-1].argmax(-1)
-        return torch.where(stop, torch.full_like(mask, self.num_queries), mask)
+        return torch.where(stop, torch.full_like(mask, logits.shape[-1] - 1), mask)
 
     @torch.no_grad()
-    def generate(self, mask_embeddings, image_features, mask_logits, image_sizes, *, use_cache=True, image_regions=None, query_classes=None):
+    def generate(self, mask_embeddings, image_features, mask_logits, image_sizes, *, use_cache=True, image_regions=None,
+                 eof_probability_threshold=None, group_iou_threshold=None,
+                 embedding_mbr_temperature=None, similarity_kernel=None, query_classes=None, nucleus_p=None):
         """Return ordered queries, mask-versus-EOF logits, and probabilities."""
         batch_size, num_queries, _ = mask_embeddings.shape
+        if nucleus_p is not None:
+            if not 0 < nucleus_p <= 1:
+                raise ValueError("Nucleus p must be in (0, 1]")
+            if (self.collapse_masks or self.independent_eof or group_iou_threshold is not None
+                    or embedding_mbr_temperature is not None or similarity_kernel is not None
+                    or eof_probability_threshold is not None):
+                raise ValueError("Nucleus sampling requires an ungrouped softmax policy without EOF gating")
+        if self.independent_eof and group_iou_threshold is not None:
+            raise ValueError('Probability grouping is defined for softmax policies only')
+        if similarity_kernel is not None and (self.independent_eof or group_iou_threshold is not None or embedding_mbr_temperature is not None):
+            raise ValueError('Learned kernel requires a softmax policy without other grouping kernels')
+        if embedding_mbr_temperature is not None and (self.independent_eof or group_iou_threshold is not None):
+            raise ValueError('Embedding MBR requires a softmax policy without hard grouping')
+        kernel = (similarity_kernel if embedding_mbr_temperature is None else
+                  embedding_agreement_kernel(mask_embeddings, embedding_mbr_temperature))
         if image_regions is None:
             image_regions = self.prepare_regions(mask_logits, image_sizes)
         exclusions = self.prepare_vocabulary_exclusions(mask_logits)
+        groups = None if group_iou_threshold is None else mask_iou_groups(mask_logits, group_iou_threshold)
+        if groups is not None:
+            exclusions = exclusions | (groups[:, :, None] == groups[:, None, :])
         compatibility = (mask_compatibility(mask_logits, query_classes, self.collapse_iou_threshold)
-                         if self.collapse_masks else None)
+                         if self.collapse_masks and groups is None and kernel is None and not self.independent_eof else None)
         unavailable = torch.zeros(batch_size, num_queries, dtype=torch.bool, device=mask_embeddings.device)
         order = torch.full((batch_size, num_queries), -1, dtype=torch.long, device=mask_embeddings.device)
         log_odds = torch.zeros(batch_size, num_queries, dtype=mask_embeddings.dtype, device=mask_embeddings.device)
@@ -407,13 +526,32 @@ class ObjectDecoder(nn.Module):
             logits = (self._decode_step(tokens[:, -1], cache) if cache is not None else
                       self(mask_embeddings, image_features, image_regions, tokens, exclusions)[:, -1])
             logits[:, :num_queries].masked_fill_(unavailable, -torch.inf)
-            selection_logits = group_logits(logits.float(), compatibility) if compatibility is not None else logits
-            next_token = self._greedy_action(selection_logits)
+            action_logits = (group_logits(logits.float(), compatibility) if compatibility is not None else
+                             logits if groups is None else grouped_action_logits(logits, groups))
+            if nucleus_p is not None:
+                next_token = nucleus_next_token(logits, nucleus_p)
+            elif kernel is not None:
+                next_token = embedding_mbr_next_token(logits, kernel, eof_probability_threshold)
+            elif self.independent_eof:
+                threshold = .5 if eof_probability_threshold is None else eof_probability_threshold
+                stop = logits[:, -1].float().sigmoid() > threshold
+                stop |= ~torch.isfinite(logits[:, :-1]).any(-1)
+                next_token = torch.where(stop, num_queries, logits[:, :-1].argmax(-1))
+            else:
+                next_token = (self._greedy_action(action_logits) if eof_probability_threshold is None
+                              else greedy_next_token(action_logits, eof_probability_threshold))
+            group_token = next_token
+            if groups is not None:
+                member_logits = logits[:, :num_queries].masked_fill(groups != next_token[:, None], -torch.inf)
+                next_token = torch.where(next_token == num_queries, next_token, member_logits.argmax(-1))
             active = ~finished & (next_token != num_queries)
             active_batch = torch.arange(batch_size, device=unavailable.device)[active]
             unavailable[active_batch] |= exclusions[active_batch, next_token[active]]
             order[active_batch, lengths[active]] = next_token[active]
-            relative_logits = selection_logits[active_batch, next_token[active]] - selection_logits[active_batch, num_queries]
+            relative_logits = (action_logits[active_batch, group_token[active]]
+                               - action_logits[active_batch, num_queries])
+            if self.independent_eof:
+                relative_logits = logits[active_batch, next_token[active]]
             log_odds[active_batch, lengths[active]] = relative_logits.to(log_odds.dtype)
             probabilities[active_batch, lengths[active]] = relative_logits.sigmoid().to(probabilities.dtype)
             lengths += active.long()
@@ -508,7 +646,8 @@ class ObjectDecoder(nn.Module):
 
     def autoregressive_log_probability(self, mask_embeddings, image_features,
                                        mask_logits, image_sizes, trajectories,
-                                       query_bias_logits=None, *, query_classes=None):
+                                       query_bias_logits=None, return_token_probabilities=False,
+                                       return_token_log_odds=False, *, query_classes=None):
         """Score sampled mask and EOF actions in one causal decoder pass."""
         batch_size, num_queries = mask_embeddings.shape[:2]
         steps = max(map(len, trajectories))
@@ -561,6 +700,11 @@ class ObjectDecoder(nn.Module):
         log_probabilities = F.log_softmax(logits, dim=-1).gather(
             -1, actions.unsqueeze(-1)
         ).squeeze(-1)
+        if return_token_log_odds:
+            chosen = logits.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+            return log_probabilities.exp(), chosen - logits[..., -1]
+        if return_token_probabilities:
+            return log_probabilities.exp()
         return torch.where(
             torch.arange(steps, device=actions.device)[None, :] < lengths[:, None],
             log_probabilities, 0.0,
