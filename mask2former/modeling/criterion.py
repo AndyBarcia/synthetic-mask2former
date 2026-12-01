@@ -294,21 +294,6 @@ class SetCriterion(nn.Module):
 
     def loss_object_decoder(self, outputs, indices, targets=None):
         """Teacher-force the best-PQ permutation, or legacy random prefix trees."""
-        if hasattr(self.object_decoder, "constrained_rollin_dag_loss"):
-            loss = self.object_decoder.constrained_rollin_dag_loss(
-                outputs["mask_embeddings"],
-                outputs["pred_logits"],
-                outputs["pred_masks"],
-                indices,
-                targets,
-                self.gt_dag_predictor,
-                self.thing_class_ids,
-                beta=4.0,
-                fp_pen=0.25,
-                min_w=0.20,
-                ent_c=0.05,
-            )
-            return {"loss_object_decoder": loss}
         if getattr(self, "object_pretrain_loss", "softmax") == "bce_iou":
             return self.loss_object_decoder_bce_iou(outputs, indices, targets)
         embeddings = outputs["mask_embeddings"]

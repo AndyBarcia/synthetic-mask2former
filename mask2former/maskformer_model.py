@@ -16,7 +16,7 @@ from detectron2.utils.memory import retry_if_cuda_oom
 from .modeling.criterion import SetCriterion
 from .modeling.matcher import HungarianMatcher
 from .modeling.object_decoder import ObjectDecoder
-from .modeling.canvas_object_decoder import CanvasAwareObjectDecoder, FrozenGTDAGPredictor
+from .modeling.canvas_object_decoder import CanvasAwareObjectDecoder
 from .modeling.sequence_judge import SequenceJudge
 from .modeling.deferred_masks import DeferredMaskProposals, render_selected_masks
 from .modeling.panoptic_paint import paint_panoptic_masks, score_panoptic_masks
@@ -220,9 +220,6 @@ class MaskFormer(nn.Module):
             object_rl_train_eof=cfg.MODEL.MASK_FORMER.OBJECT_RL_TRAIN_EOF,
         )
         criterion.standard_classification = standard
-        gt_dag_path = getattr(cfg.MODEL.MASK_FORMER, "OBJECT_GT_DAG_PATH", "")
-        if use_object_decoder and cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT <= 0 and gt_dag_path:
-            criterion.gt_dag_predictor = FrozenGTDAGPredictor(gt_dag_path)
         if cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT > 0:
             if not use_object_decoder:
                 raise ValueError("Sequence judge requires the object decoder")
