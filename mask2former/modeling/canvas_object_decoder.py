@@ -1,4 +1,4 @@
-"""5-layer pre-norm vocab-only CanvasAwareObjectDecoder."""
+"""5-layer pre-norm Prefix-LM CanvasAwareObjectDecoder."""
 
 import math
 import torch
@@ -9,7 +9,7 @@ from .object_decoder import greedy_next_token
 
 
 class CanvasAwareObjectDecoder(nn.Module):
-    """5-layer pre-norm vocab-only AR pointer decoder with dynamic canvas-overlap features."""
+    """5-layer pre-norm Prefix-LM AR pointer decoder with dynamic canvas-overlap features."""
 
     def __init__(
         self,
@@ -24,8 +24,11 @@ class CanvasAwareObjectDecoder(nn.Module):
         collapse_masks=False,
         collapse_iou_threshold=0.8,
         expected_num_objects=10.0,
+        rollout_temperature=1.0,
     ):
         super().__init__()
+        if rollout_temperature <= 0:
+            raise ValueError(f"rollout_temperature must be positive, got {rollout_temperature}")
         self.hidden_dim = hidden_dim
         self.num_queries = num_queries
         self.num_layers = num_layers
@@ -34,21 +37,21 @@ class CanvasAwareObjectDecoder(nn.Module):
         self.eof_threshold = None
         self.collapse_masks = collapse_masks
         self.collapse_iou_threshold = collapse_iou_threshold
+        self.rollout_temperature = float(rollout_temperature)
         self.scale = hidden_dim ** -0.5
 
         in_dim = mask_dim + 6  # [emb (256), log(area), x1, y1, x2, y2, fg_prob]
         self.in_proj = nn.Sequential(nn.LayerNorm(in_dim), nn.Linear(in_dim, hidden_dim))
-        self.out_proj = nn.Sequential(nn.LayerNorm(in_dim), nn.Linear(in_dim, hidden_dim))
+        self.out_proj = nn.Linear(hidden_dim, hidden_dim)
         self.bos = nn.Parameter(torch.randn(hidden_dim) * 0.02)
         self.eof_in = nn.Parameter(torch.randn(hidden_dim) * 0.02)
-        self.eof_out = nn.Parameter(torch.randn(hidden_dim) * 0.02)
         self.eof_bias = nn.Parameter(
             torch.tensor(math.log(max(num_queries, 1) / max(float(expected_num_objects), 1e-3)))
         )
 
-        # Independent pre-norm TransformerDecoderLayers (no deep-copy init bug)
+        # Independent pre-norm Prefix-LM layers (single self-attention per layer)
         self.layers = nn.ModuleList([
-            nn.TransformerDecoderLayer(
+            nn.TransformerEncoderLayer(
                 d_model=hidden_dim,
                 nhead=num_heads,
                 dim_feedforward=dim_feedforward,
@@ -110,8 +113,9 @@ class CanvasAwareObjectDecoder(nn.Module):
 
     @torch.no_grad()
     def _prepare_kv_cache(self, x_all, m64_all, area64_all, max_steps):
-        """Precompute vocab projections, cross-attn K/V, self-attn KV cache, and canvas."""
+        """Prefill the (Q+1)-token vocabulary prefix with non-causal bidirectional self-attention."""
         B, Q = x_all.shape[:2]
+        P = Q + 1
         D = self.hidden_dim
         H = self.num_heads
         Dh = D // H
@@ -119,32 +123,34 @@ class CanvasAwareObjectDecoder(nn.Module):
         dtype = x_all.dtype
 
         eof_in = self.eof_in[None, None].expand(B, 1, -1).to(dtype)
-        eof_out = self.eof_out[None, None].expand(B, 1, -1).to(dtype)
-        vocab_in = torch.cat([self.in_proj(x_all), eof_in], dim=1)    # [B, Q+1, D]
-        vocab_out = torch.cat([self.out_proj(x_all), eof_out], dim=1) # [B, Q+1, D]
+        vocab_in = torch.cat([self.in_proj(x_all), eof_in], dim=1)  # [B, P, D]
 
-        mem_k, mem_v = [], []
-        for layer in self.layers:
-            mha = layer.multihead_attn
-            w_k, w_v = mha.in_proj_weight[D:2*D], mha.in_proj_weight[2*D:]
-            b_k = mha.in_proj_bias[D:2*D] if mha.in_proj_bias is not None else None
-            b_v = mha.in_proj_bias[2*D:] if mha.in_proj_bias is not None else None
-            k = F.linear(vocab_in, w_k, b_k).view(B, Q + 1, H, Dh).transpose(1, 2)  # [B, H, Q+1, Dh]
-            v = F.linear(vocab_in, w_v, b_v).view(B, Q + 1, H, Dh).transpose(1, 2)
-            mem_k.append(k)
-            mem_v.append(v)
+        cap = P + max(max_steps + 2, 2)
+        k_cache = [torch.empty((B, H, cap, Dh), device=device, dtype=dtype) for _ in range(self.num_layers)]
+        v_cache = [torch.empty((B, H, cap, Dh), device=device, dtype=dtype) for _ in range(self.num_layers)]
 
-        cap = max(max_steps + 2, 2)
-        self_k = [torch.empty((B, H, cap, Dh), device=device, dtype=dtype) for _ in range(self.num_layers)]
-        self_v = [torch.empty((B, H, cap, Dh), device=device, dtype=dtype) for _ in range(self.num_layers)]
+        x = vocab_in
+        for li, layer in enumerate(self.layers):
+            xn = layer.norm1(x)
+            sa = layer.self_attn
+            qkv = F.linear(xn, sa.in_proj_weight, sa.in_proj_bias).chunk(3, dim=-1)
+            q = qkv[0].view(B, P, H, Dh).transpose(1, 2)
+            k = qkv[1].view(B, P, H, Dh).transpose(1, 2)
+            v = qkv[2].view(B, P, H, Dh).transpose(1, 2)
+            k_cache[li][:, :, :P] = k
+            v_cache[li][:, :, :P] = v
+            attn = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, P, D)
+            x = x + F.linear(attn, sa.out_proj.weight, sa.out_proj.bias)
+            x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
+
+        vocab_out = self.out_proj(self.norm(x)).float()  # [B, P, D]
         return {
             "step": 0,
+            "P": P,
             "vocab_in": vocab_in,
-            "vocab_out": vocab_out.float(),
-            "mem_k": mem_k,
-            "mem_v": mem_v,
-            "self_k": self_k,
-            "self_v": self_v,
+            "vocab_out": vocab_out,
+            "k_cache": k_cache,
+            "v_cache": v_cache,
             "m64": m64_all,
             "area64": area64_all,
             "canvas": torch.zeros((B, m64_all.shape[2]), device=device, dtype=torch.float32),
@@ -152,77 +158,59 @@ class CanvasAwareObjectDecoder(nn.Module):
 
     @torch.no_grad()
     def _decode_step_kv(self, prev_tok, unavail, cache):
-        """One O(1) incremental KV-cached decode step.
+        """One O(1) incremental KV-cached step with a single self-attention per layer.
         prev_tok: [B] (in [-1, Q]), unavail: [B, Q] bool. Returns float32 logits [B, Q+1].
         """
         B, Q = unavail.shape
+        P = cache["P"]
         D = self.hidden_dim
         H = self.num_heads
         Dh = D // H
         step = cache["step"]
-        vocab_in = cache["vocab_in"]
+        pos = P + step
         device = prev_tok.device
 
-        # Input token embedding [B, 1, D]
         idx = prev_tok.clamp(0, Q)
-        x = vocab_in.gather(1, idx[:, None, None].expand(B, 1, D))
+        x = cache["vocab_in"].gather(1, idx[:, None, None].expand(B, 1, D))
         bos = self.bos[None, None].to(x.dtype)
         x = torch.where((prev_tok < 0)[:, None, None], bos, x)
 
-        # Update canvas incrementally
         rows = torch.arange(B, device=device)
         valid = (prev_tok >= 0) & (prev_tok < Q)
         if valid.any():
             v_rows = rows[valid]
             cache["canvas"][v_rows] = torch.maximum(cache["canvas"][v_rows], cache["m64"][v_rows, prev_tok[valid]])
 
-        # Memory attention mask: True = allowed in SDPA bool mask
-        mem_allow = ~F.pad(unavail, (0, 1), value=False)  # [B, Q+1]
-        mem_allow = mem_allow[:, None, None, :]           # [B, 1, 1, Q+1]
+        allow = torch.ones((B, pos + 1), dtype=torch.bool, device=device)
+        allow[:, :Q] = ~unavail
+        allow = allow[:, None, None, :]  # [B, 1, 1, pos+1]
 
         for li, layer in enumerate(self.layers):
-            # 1. Pre-norm causal self-attention with KV cache
             xn = layer.norm1(x)
             sa = layer.self_attn
             qkv = F.linear(xn, sa.in_proj_weight, sa.in_proj_bias).chunk(3, dim=-1)
-            q_s = qkv[0].view(B, 1, H, Dh).transpose(1, 2)
-            k_s = qkv[1].view(B, 1, H, Dh).transpose(1, 2)
-            v_s = qkv[2].view(B, 1, H, Dh).transpose(1, 2)
-            cache["self_k"][li][:, :, step:step+1] = k_s
-            cache["self_v"][li][:, :, step:step+1] = v_s
-            attn_s = F.scaled_dot_product_attention(
-                q_s, cache["self_k"][li][:, :, :step+1], cache["self_v"][li][:, :, :step+1]
+            q = qkv[0].view(B, 1, H, Dh).transpose(1, 2)
+            k = qkv[1].view(B, 1, H, Dh).transpose(1, 2)
+            v = qkv[2].view(B, 1, H, Dh).transpose(1, 2)
+            cache["k_cache"][li][:, :, pos:pos+1] = k
+            cache["v_cache"][li][:, :, pos:pos+1] = v
+            attn = F.scaled_dot_product_attention(
+                q, cache["k_cache"][li][:, :, :pos+1], cache["v_cache"][li][:, :, :pos+1], attn_mask=allow
             ).transpose(1, 2).reshape(B, 1, D)
-            x = x + F.linear(attn_s, sa.out_proj.weight, sa.out_proj.bias)
-
-            # 2. Pre-norm vocabulary cross-attention using precomputed mem K/V
-            xn = layer.norm2(x)
-            mha = layer.multihead_attn
-            w_q = mha.in_proj_weight[:D]
-            b_q = mha.in_proj_bias[:D] if mha.in_proj_bias is not None else None
-            q_m = F.linear(xn, w_q, b_q).view(B, 1, H, Dh).transpose(1, 2)
-            attn_m = F.scaled_dot_product_attention(
-                q_m, cache["mem_k"][li], cache["mem_v"][li], attn_mask=mem_allow
-            ).transpose(1, 2).reshape(B, 1, D)
-            x = x + F.linear(attn_m, mha.out_proj.weight, mha.out_proj.bias)
-
-            # 3. Pre-norm FFN
-            xn = layer.norm3(x)
-            x = x + layer.linear2(layer.activation(layer.linear1(xn)))
+            x = x + F.linear(attn, sa.out_proj.weight, sa.out_proj.bias)
+            x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
 
         cache["step"] = step + 1
-        h = self.norm(x)[:, 0]  # [B, D]
+        h_f = self.norm(x)[:, 0].float()  # [B, D]
 
-        # Dynamic canvas overlap features [B, Q, 2]
-        c_area = cache["canvas"].sum(dim=1)  # [B]
-        inter = torch.bmm(cache["m64"], cache["canvas"][:, :, None]).squeeze(-1)  # [B, Q]
+        c_area = cache["canvas"].sum(dim=1)
+        inter = torch.bmm(cache["m64"], cache["canvas"][:, :, None]).squeeze(-1)
         has_c = (c_area > 0)[:, None]
         frac_uncov = torch.where(has_c, 1.0 - (inter / cache["area64"]), torch.ones_like(inter))
         frac_over = torch.where(has_c, inter / c_area[:, None].clamp_min(1.0), torch.zeros_like(inter))
-        c_feats = torch.stack([frac_uncov, frac_over], dim=-1).to(h.dtype)
-        c_emb = self.canvas_proj(c_feats).float()  # [B, Q, D]
+        c_feats = torch.stack([frac_uncov, frac_over], dim=-1).to(x.dtype)
+        c_emb = self.canvas_proj(c_feats).float()
 
-        h_f = h.float()
         base_logits = torch.bmm(h_f[:, None, :], cache["vocab_out"].transpose(1, 2)).squeeze(1) * self.scale
         dyn_delta = (h_f[:, None, :] * c_emb).sum(-1) * self.scale
         logits = base_logits.clone()
@@ -231,34 +219,56 @@ class CanvasAwareObjectDecoder(nn.Module):
         return logits
 
     def forward_seq_batch(self, x_all, m64_all, area64_all, prev_tokens, unavail_steps):
-        """Batched causal forward pass.
+        """Single-pass fused Prefix-LM forward pass over [prefix (P) ; suffix (T)].
         x_all: [B, Q, D+6], m64_all: [B, Q, 4096], area64_all: [B, Q],
         prev_tokens: [B, T] (in [-1, Q-1] or Q for pad/EOF), unavail_steps: [B, T, Q].
         Returns float32 logits [B, T, Q+1].
         """
         B, Q = x_all.shape[:2]
+        P = Q + 1
         T = prev_tokens.shape[1]
+        S = P + T
+        D = self.hidden_dim
+        H = self.num_heads
+        Dh = D // H
         device = x_all.device
-        eof_in = self.eof_in[None, None].expand(B, 1, -1).to(x_all.dtype)
-        eof_out = self.eof_out[None, None].expand(B, 1, -1).to(x_all.dtype)
-        vocab_in = torch.cat([self.in_proj(x_all), eof_in], dim=1)    # [B, Q+1, D]
-        vocab_out = torch.cat([self.out_proj(x_all), eof_out], dim=1) # [B, Q+1, D]
+        dtype = x_all.dtype
 
-        idx = prev_tokens.clamp(0, Q)  # [B, T]
-        tgt = vocab_in.gather(1, idx[:, :, None].expand(B, T, self.hidden_dim))
-        bos = self.bos[None, None].to(tgt.dtype)
-        tgt = torch.where((prev_tokens < 0)[:, :, None], bos, tgt)    # [B, T, D]
+        eof_in = self.eof_in[None, None].expand(B, 1, -1).to(dtype)
+        vocab_in = torch.cat([self.in_proj(x_all), eof_in], dim=1)  # [B, P, D]
 
-        causal = torch.ones((T, T), dtype=torch.bool, device=device).triu(1)
-        mem_mask = F.pad(unavail_steps, (0, 1), value=False)          # [B, T, Q+1]
-        mem_mask = mem_mask[:, None, :, :].expand(B, self.num_heads, T, Q + 1).reshape(B * self.num_heads, T, Q + 1)
+        idx = prev_tokens.clamp(0, Q)
+        tgt = vocab_in.gather(1, idx[:, :, None].expand(B, T, D))
+        bos = self.bos[None, None].to(dtype)
+        tgt = torch.where((prev_tokens < 0)[:, :, None], bos, tgt)  # [B, T, D]
 
-        h = tgt
+        x = torch.cat([vocab_in, tgt], dim=1)  # [B, P+T, D]
+
+        # Prefix-LM attention mask [B, 1, S, S]:
+        # - Prefix [0:P] attends bidirectionally to [0:P], never to suffix
+        # - Suffix [P:S] attends to available prefix [0:Q], EOF [Q], and causal suffix [P:P+t]
+        allow = torch.zeros((B, S, S), dtype=torch.bool, device=device)
+        allow[:, :P, :P] = True
+        allow[:, P:, :Q] = ~unavail_steps
+        allow[:, P:, Q] = True
+        allow[:, P:, P:] = torch.ones((T, T), dtype=torch.bool, device=device).tril()[None]
+        allow = allow[:, None, :, :]
+
         for layer in self.layers:
-            h = layer(h, vocab_in, tgt_mask=causal, memory_mask=mem_mask)
-        h = self.norm(h)  # [B, T, D]
+            xn = layer.norm1(x)
+            sa = layer.self_attn
+            qkv = F.linear(xn, sa.in_proj_weight, sa.in_proj_bias).chunk(3, dim=-1)
+            q = qkv[0].view(B, S, H, Dh).transpose(1, 2)
+            k = qkv[1].view(B, S, H, Dh).transpose(1, 2)
+            v = qkv[2].view(B, S, H, Dh).transpose(1, 2)
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=allow).transpose(1, 2).reshape(B, S, D)
+            x = x + F.linear(attn, sa.out_proj.weight, sa.out_proj.bias)
+            x = x + layer.linear2(layer.activation(layer.linear1(layer.norm2(x))))
 
-        # Batched dynamic per-step canvas overlap features [B, T, Q, 2]
+        x = self.norm(x)
+        vocab_out = self.out_proj(x[:, :P]).float()  # [B, P, D]
+        h_f = x[:, P:].float()                       # [B, T, D]
+
         with torch.no_grad():
             canvas = torch.zeros((B, m64_all.shape[2]), device=device, dtype=torch.float32)
             rows = torch.arange(B, device=device)
@@ -269,18 +279,17 @@ class CanvasAwareObjectDecoder(nn.Module):
                 if valid.any():
                     v_rows = rows[valid]
                     canvas[v_rows] = torch.maximum(canvas[v_rows], m64_all[v_rows, tok[valid]])
-                c_area = canvas.sum(dim=1)  # [B]
-                inter = torch.bmm(m64_all, canvas[:, :, None]).squeeze(-1)  # [B, Q]
+                c_area = canvas.sum(dim=1)
+                inter = torch.bmm(m64_all, canvas[:, :, None]).squeeze(-1)
                 has_c = (c_area > 0)[:, None]
                 frac_uncov = torch.where(has_c, 1.0 - (inter / area64_all), torch.ones_like(inter))
                 frac_over = torch.where(has_c, inter / c_area[:, None].clamp_min(1.0), torch.zeros_like(inter))
                 c_feats.append(torch.stack([frac_uncov, frac_over], dim=-1))
-            c_feats = torch.stack(c_feats, dim=1).to(h.dtype)  # [B, T, Q, 2]
+            c_feats = torch.stack(c_feats, dim=1).to(x.dtype)
 
-        c_emb = self.canvas_proj(c_feats)  # [B, T, Q, D]
-        h_f = h.float()
-        base_logits = torch.bmm(h_f, vocab_out.float().transpose(1, 2)) * self.scale  # [B, T, Q+1]
-        dyn_delta = (h_f[:, :, None, :] * c_emb.float()).sum(-1) * self.scale         # [B, T, Q]
+        c_emb = self.canvas_proj(c_feats).float()  # [B, T, Q, D]
+        base_logits = torch.bmm(h_f, vocab_out.transpose(1, 2)) * self.scale
+        dyn_delta = (h_f[:, :, None, :] * c_emb).sum(-1) * self.scale
         logits = base_logits.clone()
         logits[:, :, :Q] = logits[:, :, :Q] + dyn_delta
         logits[:, :, Q] = logits[:, :, Q] + self.eof_bias.float()
@@ -393,7 +402,7 @@ class CanvasAwareObjectDecoder(nn.Module):
                 sl = lg.clone()
                 sl[:, :Q].masked_fill_(u, -torch.inf)
                 no_valid = ~torch.isfinite(sl[:, :Q]).any(dim=-1)
-                sampled_tok = torch.distributions.Categorical(logits=sl).sample()
+                sampled_tok = torch.distributions.Categorical(logits=sl / self.rollout_temperature).sample()
                 greedy_tok = greedy_next_token(sl, eof_probability_threshold=self.eof_threshold)
                 toks = torch.where(is_greedy, greedy_tok, sampled_tok)
                 toks = torch.where(done | no_valid, torch.full_like(toks, Q), toks)
@@ -429,7 +438,7 @@ class CanvasAwareObjectDecoder(nn.Module):
             x_all.repeat(k, 1, 1), m64_all.repeat(k, 1, 1), area64_all.repeat(k, 1), prev_s, u_s
         )
         lg_s = lg_s.masked_fill(F.pad(u_s, (0, 1), value=False), -torch.inf)
-        lp_s = F.log_softmax(lg_s, dim=-1)
+        lp_s = F.log_softmax(lg_s / self.rollout_temperature, dim=-1)
         tok_lp = lp_s.gather(2, acts_s[:, :, None]).squeeze(-1)
         traj_lp = torch.where(valid_step, tok_lp, torch.zeros_like(tok_lp)).sum(dim=1).reshape(k, B)
 

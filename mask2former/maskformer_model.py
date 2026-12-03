@@ -210,6 +210,7 @@ class MaskFormer(nn.Module):
                     eof_threshold=cfg.MODEL.MASK_FORMER.OBJECT_DEC_EOF_THRESHOLD,
                     collapse_masks=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_MASKS,
                     collapse_iou_threshold=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_IOU_THRESHOLD,
+                    rollout_temperature=cfg.MODEL.MASK_FORMER.OBJECT_RL_ROLLOUT_TEMPERATURE,
                 )
                 if cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0
                 else ObjectDecoder(
