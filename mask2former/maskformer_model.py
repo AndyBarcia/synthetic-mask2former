@@ -200,7 +200,9 @@ class MaskFormer(nn.Module):
             ).values(),
             object_decoder=(
                 CanvasAwareObjectDecoder(
-                    cfg.MODEL.SEM_SEG_HEAD.MASK_DIM,
+                    cfg.MODEL.MASK_FORMER.HIDDEN_DIM
+                    if cfg.MODEL.MASK_FORMER.OBJECT_DEC_USE_HIDDEN_STATES
+                    else cfg.MODEL.SEM_SEG_HEAD.MASK_DIM,
                     cfg.MODEL.MASK_FORMER.HIDDEN_DIM,
                     cfg.MODEL.MASK_FORMER.NUM_OBJECT_QUERIES,
                     cfg.MODEL.MASK_FORMER.OBJECT_DEC_LAYERS,
@@ -211,6 +213,7 @@ class MaskFormer(nn.Module):
                     collapse_masks=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_MASKS,
                     collapse_iou_threshold=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_IOU_THRESHOLD,
                     rollout_temperature=cfg.MODEL.MASK_FORMER.OBJECT_RL_ROLLOUT_TEMPERATURE,
+                    use_hidden_states=cfg.MODEL.MASK_FORMER.OBJECT_DEC_USE_HIDDEN_STATES,
                 )
                 if cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0
                 else ObjectDecoder(
@@ -291,6 +294,17 @@ class MaskFormer(nn.Module):
         if criterion.object_pretrain_best_of_k < 0:
             raise ValueError("OBJECT_PRETRAIN_BEST_OF_K must be nonnegative")
         criterion.hybrid_selected_panoptic_supervision = cfg.MODEL.MASK_FORMER.HYBRID_SELECTED_PANOPTIC_SUPERVISION
+        criterion.hybrid_preferential_decoder_matching = cfg.MODEL.MASK_FORMER.HYBRID_PREFERENTIAL_DECODER_MATCHING
+        criterion.proposals_per_gt = int(cfg.MODEL.MASK_FORMER.PROPOSALS_PER_GT)
+        if criterion.proposals_per_gt < 1:
+            raise ValueError("PROPOSALS_PER_GT must be at least 1")
+        criterion.extra_proposal_min_iou = float(cfg.MODEL.MASK_FORMER.EXTRA_PROPOSAL_MIN_IOU)
+        criterion.extra_proposal_require_correct_class = bool(
+            cfg.MODEL.MASK_FORMER.EXTRA_PROPOSAL_REQUIRE_CORRECT_CLASS
+        )
+        criterion.extra_proposal_iou_thresholds = tuple(
+            float(t) for t in cfg.MODEL.MASK_FORMER.EXTRA_PROPOSAL_IOU_THRESHOLDS
+        )
         if criterion.hybrid_selected_panoptic_supervision and (
             cfg.MODEL.MASK_FORMER.OBJECT_RL_ONLY
             or cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT <= 0
@@ -439,9 +453,14 @@ class MaskFormer(nn.Module):
             if self.kernel_only_rl:
                 kernel_options["similarity_kernel"] = self.criterion.mask_kernel(
                     outputs["mask_embeddings"], outputs["pred_logits"], outputs["pred_masks"])
+            object_decoder_embeddings = (
+                outputs["decoder_hidden_states"]
+                if getattr(self.criterion.object_decoder, "use_hidden_states", False)
+                else outputs["mask_embeddings"]
+            )
             generated_objects = (
                 self.criterion.object_decoder.generate(
-                    outputs["mask_embeddings"], outputs["object_decoder_image_features"],
+                    object_decoder_embeddings, outputs["object_decoder_image_features"],
                     outputs["pred_masks"], outputs["object_decoder_image_sizes"],
                     query_classes=outputs["pred_logits"][..., :-1].argmax(-1),
                     pred_logits=outputs["pred_logits"],

@@ -85,7 +85,7 @@ def generate_proposal_permutations(indices, k, device):
 
 
 def multiple_proposal_loss(criterion, outputs, targets):
-    if criterion.mask_loss_type != 'full_cuda':
+    if getattr(criterion, 'mask_loss_type', 'point') != 'full_cuda':
         return _configured_multiple_proposal_loss(criterion, outputs, targets)
     from .full_mask_losses import prepare_full_targets, full_cuda_matching_loss
     from .assigned_full_mask_losses import assigned_full_losses, repeated_full_matching
@@ -126,7 +126,11 @@ def multiple_proposal_loss(criterion, outputs, targets):
         losses.update({key + ('' if depth == 0 else f'_{depth - 1}'): value
                        for key, value in values.items()})
     object_indices = [(src, dst // criterion.proposals_per_gt) for src, dst in indices]
-    losses.update(criterion.loss_object_decoder(outputs, object_indices, targets))
+    if criterion.object_decoder is not None:
+        if criterion.object_rl_weight <= 0:
+            losses.update(criterion.loss_object_decoder(outputs, object_indices, targets))
+        if criterion.object_rl_weight > 0:
+            losses.update(criterion.loss_object_rl(outputs, targets))
     storage = get_event_storage()
     represented = sum(dst.unique().numel() for _, dst in object_indices)
     objects = sum(len(t['labels']) for t in targets)
@@ -173,7 +177,11 @@ def _configured_multiple_proposal_loss(criterion, outputs, targets):
             losses.update({key + ('' if depth == 0 else f'_{depth - 1}'): value
                            for key, value in values.items()})
     object_indices = indices if dynamic else [(src, dst // criterion.proposals_per_gt) for src, dst in indices]
-    losses.update(criterion.loss_object_decoder(outputs, object_indices, targets))
+    if criterion.object_decoder is not None:
+        if criterion.object_rl_weight <= 0:
+            losses.update(criterion.loss_object_decoder(outputs, object_indices, targets))
+        if criterion.object_rl_weight > 0:
+            losses.update(criterion.loss_object_rl(outputs, targets))
     storage = get_event_storage()
     represented = sum(dst.unique().numel() for _, dst in object_indices)
     objects = sum(len(t['labels']) for t in targets)

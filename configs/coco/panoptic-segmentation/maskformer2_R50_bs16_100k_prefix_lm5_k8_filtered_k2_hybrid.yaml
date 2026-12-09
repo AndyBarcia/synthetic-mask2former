@@ -1,0 +1,25 @@
+# Fresh 100k hybrid mode: Mask2Former supervised with filtered k=2 multiple-proposal matching (IoU > 0.5 + correct class) + 5L Prefix-LM CanvasAwareObjectDecoder (AMP fix: FP32 RL), paint/paint batch_pq K=8 RLOO from iter 0.
+_BASE_: maskformer2_R50_bs16_50ep.yaml
+MODEL:
+  WEIGHTS: /home/andy.barcia/.torch/iopath_cache/detectron2/ImageNetPretrained/torchvision/R-50.pkl
+  MASK_FORMER:
+    PROPOSALS_PER_GT: 2
+    EXTRA_PROPOSAL_MIN_IOU: 0.5
+    EXTRA_PROPOSAL_REQUIRE_CORRECT_CLASS: true
+    OBJECT_DEC_LAYERS: 5
+    OBJECT_PRETRAIN_BEST_OF_K: 0
+    OBJECT_RL_WEIGHT: 1.0
+    OBJECT_RL_ONLY: false
+    OBJECT_RL_REWARD: batch_pq
+    OBJECT_RL_NUM_SAMPLES: 8
+    OBJECT_RL_MAX_STEPS: 101
+    OBJECT_RL_TRAIN_EOF: true
+TRAINING:
+  MODE: hybrid
+  RL:
+    WEIGHT: 1.0
+    MAX_ITER: 100000
+    BASE_LR: 0.0001
+    STEPS: [80000, 95000]
+    WARMUP_ITERS: 0
+SEED: 30084385

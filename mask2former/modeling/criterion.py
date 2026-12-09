@@ -765,6 +765,8 @@ class SetCriterion(nn.Module):
             sampled_reward, greedy_reward = self._object_rollout_rewards(
                 sampled, greedy, outputs, targets
             )
+        if getattr(self, "hybrid_preferential_decoder_matching", False):
+            outputs["greedy_panoptic_orders"] = greedy
         if getattr(self, "hybrid_selected_panoptic_supervision", False):
             # Choose per image from the exact sampled rewards used by RL, with
             # greedy included. No second rollout or imitation objective.
@@ -970,6 +972,116 @@ class SetCriterion(nn.Module):
         return losses
 
 
+    @torch.no_grad()
+    def _decoder_preferential_pairs(self, outputs_without_aux, mask_targets, greedy_orders):
+        """Return per-image (pref_src, pref_tgt) pairs for painted selected queries with IoU>0.5 & same class."""
+        pref_pairs = []
+        total_pref = 0
+        total_gt = 0
+        reverse = getattr(self, "object_rl_paint_order", "forward") == "reverse"
+        for b, (raw_order, target) in enumerate(zip(greedy_orders, mask_targets)):
+            pred_masks = outputs_without_aux["pred_masks"][b]
+            pred_logits = outputs_without_aux["pred_logits"][b]
+            _, hm, wm = pred_masks.shape
+            tgt_labels = target["labels"]
+            tgt_masks = target["masks"]
+            num_gt = len(tgt_labels)
+            total_gt += num_gt
+
+            order = list(reversed(raw_order)) if reverse else list(raw_order)
+            order = [q for i, q in enumerate(order) if q not in order[i + 1:]]
+
+            pref_src = []
+            pref_tgt = []
+            if order and num_gt > 0:
+                sel_bin = pred_masks[order] > 0
+                ranks = torch.arange(1, len(order) + 1, device=pred_masks.device)
+                rank, winner = (sel_bin * ranks[:, None, None]).max(0)
+                painted = torch.stack([(rank > 0) & (winner == i) for i in range(len(order))], dim=0)
+                tgt_bin = F.interpolate(
+                    tgt_masks[:, None].float(), size=(hm, wm), mode="nearest"
+                )[:, 0] > 0.5
+                p_flat = painted.flatten(1).float()
+                t_flat = tgt_bin.flatten(1).float()
+                inter = p_flat @ t_flat.T
+                union = p_flat.sum(1, keepdim=True) + t_flat.sum(1, keepdim=True).T - inter
+                iou = inter / union.clamp_min(1.0)
+                sel_cls = pred_logits[order].argmax(-1)
+                valid = (sel_cls[:, None] == tgt_labels[None, :]) & (iou > 0.5)
+                if valid.any():
+                    valid_scores = iou.masked_fill(~valid, -1.0)
+                    used_q = set()
+                    used_t = set()
+                    flat_order = torch.argsort(valid_scores.flatten(), descending=True)
+                    for flat_idx in flat_order.tolist():
+                        score = valid_scores.flatten()[flat_idx].item()
+                        if score <= 0.5:
+                            break
+                        si = flat_idx // num_gt
+                        ti = flat_idx % num_gt
+                        if si in used_q or ti in used_t:
+                            continue
+                        used_q.add(si)
+                        used_t.add(ti)
+                        pref_src.append(order[si])
+                        pref_tgt.append(ti)
+
+            total_pref += len(pref_tgt)
+            pref_pairs.append((pref_src, pref_tgt))
+
+        try:
+            from detectron2.utils.events import get_event_storage
+            storage = get_event_storage()
+            storage.put_scalar("match/pref_gt_count", total_pref / max(len(mask_targets), 1))
+            storage.put_scalar("match/hung_gt_count", (total_gt - total_pref) / max(len(mask_targets), 1))
+            storage.put_scalar("match/pref_gt_ratio", total_pref / max(total_gt, 1))
+        except Exception:
+            pass
+        return pref_pairs
+
+    @torch.no_grad()
+    def _merge_preferential_with_hungarian(self, layer_outputs, mask_targets, pref_pairs):
+        """Lock pref_pairs and run Hungarian matching on remaining queries and GTs for any decoder layer."""
+        indices = []
+        for b, ((pref_src, pref_tgt), target) in enumerate(zip(pref_pairs, mask_targets)):
+            pred_masks = layer_outputs["pred_masks"][b]
+            pred_logits = layer_outputs["pred_logits"][b]
+            num_queries = pred_masks.shape[0]
+            tgt_labels = target["labels"]
+            tgt_masks = target["masks"]
+            num_gt = len(tgt_labels)
+
+            used_q_set = set(pref_src)
+            used_t_set = set(pref_tgt)
+            rem_q = [q for q in range(num_queries) if q not in used_q_set]
+            rem_t = [t for t in range(num_gt) if t not in used_t_set]
+
+            src_list = list(pref_src)
+            tgt_list = list(pref_tgt)
+            if rem_q and rem_t:
+                rem_q_t = torch.as_tensor(rem_q, dtype=torch.long, device=pred_masks.device)
+                rem_t_t = torch.as_tensor(rem_t, dtype=torch.long, device=tgt_labels.device)
+                sub_out = {
+                    "pred_masks": pred_masks[rem_q_t][None],
+                    "pred_logits": pred_logits[rem_q_t][None],
+                }
+                sub_tgt = [{"labels": tgt_labels[rem_t_t], "masks": tgt_masks[rem_t_t]}]
+                h_src, h_tgt = self.matcher(sub_out, sub_tgt)[0]
+                src_list.extend(rem_q_t[h_src].tolist())
+                tgt_list.extend(rem_t_t[h_tgt].tolist())
+
+            indices.append((
+                torch.as_tensor(src_list, dtype=torch.int64),
+                torch.as_tensor(tgt_list, dtype=torch.int64),
+            ))
+        return indices
+
+    @torch.no_grad()
+    def _preferential_decoder_matching(self, outputs_without_aux, mask_targets, greedy_orders):
+        """Preferentially match object-decoder-selected queries (IoU>0.5 & same class), Hungarian for the rest."""
+        pref_pairs = self._decoder_preferential_pairs(outputs_without_aux, mask_targets, greedy_orders)
+        return self._merge_preferential_with_hungarian(outputs_without_aux, mask_targets, pref_pairs)
+
     def forward(self, outputs, targets):
         """This performs the loss computation.
         Parameters:
@@ -979,6 +1091,9 @@ class SetCriterion(nn.Module):
         """
         if getattr(self, "hybrid_selected_panoptic_supervision", False):
             return self.loss_selected_panoptic(outputs, targets)
+        if getattr(self, "proposals_per_gt", 1) > 1:
+            from .multiple_proposals import multiple_proposal_loss
+            return multiple_proposal_loss(self, outputs, targets)
 
         outputs_without_aux = {k: v for k, v in outputs.items() if k != "aux_outputs"}
         mask_targets = self._mask_targets(targets, num_queries=outputs["pred_masks"].shape[1])
@@ -992,7 +1107,22 @@ class SetCriterion(nn.Module):
             )
 
         # Retrieve the matching between the outputs of the last layer and the targets
-        indices = self.matcher(outputs_without_aux, mask_targets)
+        pref_rl_losses = None
+        pref_pairs = None
+        if (
+            getattr(self, "hybrid_preferential_decoder_matching", False)
+            and self.object_decoder is not None
+            and self.object_rl_weight > 0
+        ):
+            pref_rl_losses = self.loss_object_rl(outputs, targets)
+            pref_pairs = self._decoder_preferential_pairs(
+                outputs_without_aux, mask_targets, outputs["greedy_panoptic_orders"]
+            )
+            indices = self._merge_preferential_with_hungarian(
+                outputs_without_aux, mask_targets, pref_pairs
+            )
+        else:
+            indices = self.matcher(outputs_without_aux, mask_targets)
         object_indices = self._object_indices(indices, targets)
 
         # Compute the average number of target boxes accross all nodes, for normalization purposes
@@ -1014,12 +1144,19 @@ class SetCriterion(nn.Module):
             if self.object_rl_weight <= 0:
                 losses.update(self.loss_object_decoder(outputs, object_indices, targets))
             if self.object_rl_weight > 0:
-                losses.update(self.loss_object_rl(outputs, targets))
+                losses.update(
+                    pref_rl_losses if pref_rl_losses is not None else self.loss_object_rl(outputs, targets)
+                )
 
         # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
         if "aux_outputs" in outputs:
             for i, aux_outputs in enumerate(outputs["aux_outputs"]):
-                indices = self.matcher(aux_outputs, mask_targets)
+                if pref_pairs is not None:
+                    indices = self._merge_preferential_with_hungarian(
+                        aux_outputs, mask_targets, pref_pairs
+                    )
+                else:
+                    indices = self.matcher(aux_outputs, mask_targets)
                 object_indices = self._object_indices(indices, targets)
                 for loss in self.losses:
                     loss_targets, loss_indices = ((mask_targets, indices) if loss == "masks"
