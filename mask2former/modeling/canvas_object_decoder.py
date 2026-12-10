@@ -25,6 +25,7 @@ class CanvasAwareObjectDecoder(nn.Module):
         collapse_iou_threshold=0.8,
         expected_num_objects=10.0,
         rollout_temperature=1.0,
+        no_background_class=False,
     ):
         super().__init__()
         if rollout_temperature <= 0:
@@ -38,6 +39,7 @@ class CanvasAwareObjectDecoder(nn.Module):
         self.collapse_masks = collapse_masks
         self.collapse_iou_threshold = collapse_iou_threshold
         self.rollout_temperature = float(rollout_temperature)
+        self.no_background_class = bool(no_background_class)
         self.scale = hidden_dim ** -0.5
 
         in_dim = mask_dim + 6  # [emb (256), log(area), x1, y1, x2, y2, fg_prob]
@@ -83,7 +85,7 @@ class CanvasAwareObjectDecoder(nn.Module):
         return exclusions | eye
 
     @staticmethod
-    def _build_query_features(mask_embeddings, pred_logits, mask_logits):
+    def _build_query_features(mask_embeddings, pred_logits, mask_logits, no_background_class=False):
         """Returns x [B, Q, D+6], masks_64 [B, Q, 4096], masks_64_area [B, Q]."""
         B, Q, H, W = mask_logits.shape
         device = mask_embeddings.device
@@ -100,7 +102,7 @@ class CanvasAwareObjectDecoder(nn.Module):
             x1 = torch.where(ne, torch.where(any_x, x_idx, W - 1).amin(2).float() / max(W - 1, 1), 0.0)
             x2 = torch.where(ne, torch.where(any_x, x_idx, 0).amax(2).float() / max(W - 1, 1), 0.0)
             geom = torch.stack([torch.log(area_all + 1e-5), x1, y1, x2, y2], dim=-1)  # [B, Q, 5]
-            if pred_logits is not None:
+            if pred_logits is not None and not no_background_class:
                 fg = (1.0 - F.softmax(pred_logits.detach().float(), dim=-1)[..., -1]).unsqueeze(-1)
             else:
                 fg = torch.full((B, Q, 1), 0.5, device=device)
@@ -318,7 +320,9 @@ class CanvasAwareObjectDecoder(nn.Module):
         if max_steps is None:
             max_steps = min(Q, 35)
         thresh = self.eof_threshold if eof_probability_threshold is None else eof_probability_threshold
-        x_all, m64_all, area64_all = self._build_query_features(mask_embeddings, pred_logits, mask_logits)
+        x_all, m64_all, area64_all = self._build_query_features(
+            mask_embeddings, pred_logits, mask_logits, no_background_class=self.no_background_class
+        )
         excl_all = self.prepare_vocabulary_exclusions(mask_logits)
         cache = self._prepare_kv_cache(x_all, m64_all, area64_all, max_steps)
 
@@ -378,7 +382,9 @@ class CanvasAwareObjectDecoder(nn.Module):
         pred_masks = outputs["pred_masks"].float()
         B, Q = mask_embeddings.shape[:2]
 
-        x_all, m64_all, area64_all = self._build_query_features(mask_embeddings, pred_logits, pred_masks)
+        x_all, m64_all, area64_all = self._build_query_features(
+            mask_embeddings, pred_logits, pred_masks, no_background_class=self.no_background_class
+        )
         excl_all = self.prepare_vocabulary_exclusions(pred_masks)
 
         with torch.no_grad():

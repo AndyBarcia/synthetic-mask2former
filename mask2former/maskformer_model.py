@@ -126,6 +126,7 @@ class MaskFormer(nn.Module):
         sem_seg_head = build_sem_seg_head(cfg, backbone.output_shape())
 
         standard = cfg.MODEL.MASK_FORMER.STANDARD_CLASSIFICATION
+        no_background_class = cfg.MODEL.MASK_FORMER.NO_BACKGROUND_CLASS
         sem_seg_head.predictor.standard_classification = standard
         if standard:
             sem_seg_head.predictor.query_bias_embed.requires_grad_(False)
@@ -150,6 +151,7 @@ class MaskFormer(nn.Module):
         )
 
         matcher.standard_classification = standard
+        matcher.no_background_class = no_background_class
         weight_dict = {
             "loss_ce": class_weight,
             "loss_mask": mask_weight,
@@ -213,7 +215,7 @@ class MaskFormer(nn.Module):
                     collapse_masks=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_MASKS,
                     collapse_iou_threshold=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_IOU_THRESHOLD,
                     rollout_temperature=cfg.MODEL.MASK_FORMER.OBJECT_RL_ROLLOUT_TEMPERATURE,
-                    use_hidden_states=cfg.MODEL.MASK_FORMER.OBJECT_DEC_USE_HIDDEN_STATES,
+                    no_background_class=no_background_class,
                 )
                 if cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0
                 else ObjectDecoder(
@@ -242,6 +244,7 @@ class MaskFormer(nn.Module):
             object_rl_train_eof=cfg.MODEL.MASK_FORMER.OBJECT_RL_TRAIN_EOF,
         )
         criterion.standard_classification = standard
+        criterion.no_background_class = no_background_class
         if cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT > 0:
             if not use_object_decoder:
                 raise ValueError("Sequence judge requires the object decoder")

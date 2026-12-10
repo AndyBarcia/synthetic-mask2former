@@ -12,7 +12,8 @@ def repeat_object_targets(targets, copies):
 
 @torch.no_grad()
 def filter_extra_proposals(outputs, targets, indices, copies, min_iou,
-                           require_correct_class=False, extra_iou_thresholds=()):
+                           require_correct_class=False, extra_iou_thresholds=(),
+                           ignore_background_class=False):
     """Filter fixed-k matches, retaining the highest-IoU match for every represented GT.
 
     Rejected queries become unmatched/no-object. Indices still refer to repeated
@@ -57,8 +58,10 @@ def filter_extra_proposals(outputs, targets, indices, copies, min_iou,
         else:
             keep = quality > min_iou
         if require_correct_class:
-            # Include no-object in argmax: a background prediction is incorrect.
-            classes = outputs['pred_logits'][batch_index].argmax(-1)
+            logits_cls = outputs['pred_logits'][batch_index]
+            if ignore_background_class:
+                logits_cls = logits_cls[..., :-1]
+            classes = logits_cls.argmax(-1)
             keep &= classes[src.to(logits.device)] == target['labels'].to(logits.device)[parents]
         keep |= rank == 0
         filtered.append((src[keep.to(src.device)], dst[keep.to(dst.device)]))
@@ -104,7 +107,8 @@ def multiple_proposal_loss(criterion, outputs, targets):
             before = sum(len(q) for q, _ in indices)
             indices = filter_extra_proposals(layer, targets, indices, criterion.proposals_per_gt,
                 min_iou, getattr(criterion, 'extra_proposal_require_correct_class', False),
-                getattr(criterion, 'extra_proposal_iou_thresholds', ()))
+                getattr(criterion, 'extra_proposal_iou_thresholds', ()),
+                ignore_background_class=getattr(criterion, 'no_background_class', False))
             return indices, costs, before
         indices, result = full_cuda_matching_loss(criterion.matcher, layer, repeated, metadata)
         return indices, result, sum(len(q) for q, _ in indices)
@@ -151,11 +155,14 @@ def _configured_multiple_proposal_loss(criterion, outputs, targets):
     min_iou = getattr(criterion, 'extra_proposal_min_iou', -1.0)
     correct_class = getattr(criterion, 'extra_proposal_require_correct_class', False)
     thresholds = getattr(criterion, 'extra_proposal_iou_thresholds', ())
+    ignore_bg = getattr(criterion, 'no_background_class', False)
     repeated = targets if dynamic else repeat_object_targets(targets, criterion.proposals_per_gt)
     indices = criterion.matcher(outputs, repeated)
     before_filter = sum(len(src) for src, _ in indices)
     if min_iou >= 0:
-        indices = filter_extra_proposals(outputs, targets, indices, criterion.proposals_per_gt, min_iou, correct_class, thresholds)
+        indices = filter_extra_proposals(outputs, targets, indices, criterion.proposals_per_gt,
+                                         min_iou, correct_class, thresholds,
+                                         ignore_background_class=ignore_bg)
     count = outputs['pred_masks'].new_tensor([sum(len(src) for src, _ in indices)])
     if is_dist_avail_and_initialized():
         torch.distributed.all_reduce(count)
@@ -165,7 +172,8 @@ def _configured_multiple_proposal_loss(criterion, outputs, targets):
         layer_indices = indices if depth == 0 else criterion.matcher(layer, repeated)
         if min_iou >= 0 and depth > 0:
             layer_indices = filter_extra_proposals(layer, targets, layer_indices,
-                                                    criterion.proposals_per_gt, min_iou, correct_class, thresholds)
+                                                    criterion.proposals_per_gt, min_iou, correct_class, thresholds,
+                                                    ignore_background_class=ignore_bg)
         layer_count = count
         if (dynamic or min_iou >= 0) and depth > 0:
             matched = outputs['pred_masks'].new_tensor([sum(len(src) for src, _ in layer_indices)])

@@ -242,7 +242,8 @@ class SetCriterion(nn.Module):
 
     def loss_labels(self, outputs, targets, indices, num_masks):
         """Classify queries, optionally including standard no-object targets."""
-        if getattr(self, "standard_classification", False):
+        if (getattr(self, "standard_classification", False)
+                and not getattr(self, "no_background_class", False)):
             logits = outputs["pred_logits"].float()
             classes = torch.full(logits.shape[:2], self.num_classes,
                                  dtype=torch.long, device=logits.device)

@@ -181,8 +181,9 @@ class HungarianMatcher(nn.Module):
 
             # The final logit is the unused legacy background channel.
             logits = outputs["pred_logits"][b]
-            out_prob = (logits.softmax(-1)[:, :-1] if getattr(self, "standard_classification", False)
-                        else logits[:, :-1].softmax(-1))
+            use_bg = (getattr(self, "standard_classification", False)
+                      and not getattr(self, "no_background_class", False))
+            out_prob = logits.softmax(-1)[:, :-1] if use_bg else logits[:, :-1].softmax(-1)
             tgt_ids = targets[b]["labels"]
 
             if tgt_ids.numel() == 0:
