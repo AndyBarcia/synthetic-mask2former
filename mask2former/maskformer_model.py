@@ -158,6 +158,8 @@ class MaskFormer(nn.Module):
             "loss_dice": dice_weight,
             "loss_query_bias": query_bias_weight,
         }
+        if cfg.MODEL.MASK_FORMER.IOU_HEAD_WEIGHT > 0:
+            weight_dict["loss_iou"] = cfg.MODEL.MASK_FORMER.IOU_HEAD_WEIGHT
 
         use_object_decoder = (
             cfg.MODEL.MASK_FORMER.TRANSFORMER_DECODER_NAME == "MultiScaleMaskedTransformerDecoder"
@@ -182,6 +184,8 @@ class MaskFormer(nn.Module):
             weight_dict.update(aux_weight_dict)
 
         losses = ["labels", "masks"] if standard else ["labels", "masks", "query_bias"]
+        if cfg.MODEL.MASK_FORMER.IOU_HEAD_WEIGHT > 0:
+            losses.append("iou")
         if standard:
             weight_dict = {k: v for k, v in weight_dict.items() if not k.startswith("loss_query_bias")}
 
@@ -216,6 +220,7 @@ class MaskFormer(nn.Module):
                     collapse_iou_threshold=cfg.MODEL.MASK_FORMER.OBJECT_DEC_COLLAPSE_IOU_THRESHOLD,
                     rollout_temperature=cfg.MODEL.MASK_FORMER.OBJECT_RL_ROLLOUT_TEMPERATURE,
                     no_background_class=no_background_class,
+                    append_foreground=cfg.MODEL.MASK_FORMER.OBJECT_APPEND_FOREGROUND,
                 )
                 if cfg.MODEL.MASK_FORMER.OBJECT_RL_WEIGHT > 0
                 else ObjectDecoder(
@@ -245,6 +250,7 @@ class MaskFormer(nn.Module):
         )
         criterion.standard_classification = standard
         criterion.no_background_class = no_background_class
+        criterion.iou_head_binary = cfg.MODEL.MASK_FORMER.IOU_HEAD_BINARY
         if cfg.MODEL.MASK_FORMER.SEQUENCE_JUDGE_WEIGHT > 0:
             if not use_object_decoder:
                 raise ValueError("Sequence judge requires the object decoder")
@@ -467,6 +473,7 @@ class MaskFormer(nn.Module):
                     outputs["pred_masks"], outputs["object_decoder_image_sizes"],
                     query_classes=outputs["pred_logits"][..., :-1].argmax(-1),
                     pred_logits=outputs["pred_logits"],
+                    pred_ious=outputs.get("pred_ious"),
                     **kernel_options,
                     **({"nucleus_p": self.criterion.nucleus_p} if self.criterion.nucleus_p is not None else {}),
                     **({"image_regions": outputs["object_decoder_image_regions"]} if deferred else {}),

@@ -264,6 +264,32 @@ class SetCriterion(nn.Module):
             return {"loss_ce": src_logits.sum()}
         return {"loss_ce": F.cross_entropy(src_logits, target_classes_o)}
 
+    @torch.no_grad()
+    def quality_targets(self, outputs, targets):
+        """Best same-class mask IoU for every query, independent of assignment."""
+        masks = outputs["pred_masks"]
+        classes = outputs["pred_logits"][..., :self.num_classes].argmax(-1)
+        quality = torch.zeros_like(outputs["pred_ious"], dtype=torch.float32)
+        with torch.autocast(device_type=masks.device.type, enabled=False):
+            for b, target in enumerate(targets):
+                if not len(target["labels"]):
+                    continue
+                truth = F.interpolate(target["masks"][:, None].float(), size=masks.shape[-2:],
+                                      mode="bilinear", align_corners=False)[:, 0]
+                gt = (truth > 0.5).flatten(1).float()
+                pred = (masks[b] > 0).flatten(1).float()
+                intersection = pred @ gt.T
+                union = pred.sum(1, keepdim=True) + gt.sum(1) - intersection
+                same = classes[b, :, None] == target["labels"][None, :]
+                quality[b] = ((intersection / union.clamp_min(1)) * same).amax(1)
+        return (quality > 0.5).float() if self.iou_head_binary else quality
+
+    def loss_iou(self, outputs, targets, indices, num_masks):
+        loss = F.binary_cross_entropy_with_logits(
+            outputs["pred_ious"].float(), self.quality_targets(outputs, targets))
+        return {"loss_iou": loss}
+
+
     def loss_query_bias(self, outputs, targets, indices, num_masks):
         """Supervise matched GT/query pairs as positives, other pairs as negatives."""
         if "gt_query_bias_logits" in outputs:
@@ -899,6 +925,7 @@ class SetCriterion(nn.Module):
     def get_loss(self, loss, outputs, targets, indices, num_masks):
         loss_map = {
             'labels': self.loss_labels,
+            'iou': self.loss_iou,
             'masks': self.loss_masks,
             'query_bias': self.loss_query_bias,
         }

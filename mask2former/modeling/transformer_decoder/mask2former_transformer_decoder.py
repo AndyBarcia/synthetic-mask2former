@@ -249,6 +249,7 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
         mask_dim: int,
         enforce_input_project: bool,
         inference_mask_optimization: bool = True,
+        use_iou_head: bool = False,
     ):
         """
         NOTE: this interface is experimental.
@@ -272,6 +273,7 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
         assert mask_classification, "Only support mask classification model"
         self.mask_classification = mask_classification
         self.inference_mask_optimization = inference_mask_optimization
+        self.use_iou_head = use_iou_head
 
         # positional encoding
         N_steps = hidden_dim // 2
@@ -336,6 +338,8 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
         if self.mask_classification:
             self.class_embed = nn.Linear(hidden_dim, num_classes + 1)
         self.mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
+        if self.use_iou_head:
+            self.iou_embed = MLP(hidden_dim, hidden_dim, 1, 3)
 
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
@@ -362,6 +366,7 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
 
         ret["mask_dim"] = cfg.MODEL.SEM_SEG_HEAD.MASK_DIM
         ret["inference_mask_optimization"] = cfg.MODEL.MASK_FORMER.INFERENCE_MASK_OPTIMIZATION
+        ret["use_iou_head"] = cfg.MODEL.MASK_FORMER.IOU_HEAD_WEIGHT > 0
 
         return ret
 
@@ -392,6 +397,7 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
 
         predictions_class = []
         predictions_mask = []
+        predictions_iou = []
 
         efficient = (not self.training and self.inference_mask_optimization
                      and optimize_inference is not False)
@@ -403,10 +409,12 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
                                 for size in set(map(tuple, size_list))}
             attn_mask = self.forward_attention_mask(output, resized_features[tuple(size_list[0])])
         else:
-            outputs_class, outputs_mask, attn_mask = self.forward_prediction_heads(
+            outputs_class, outputs_mask, attn_mask, outputs_iou = self.forward_prediction_heads(
                 output, mask_features, attn_mask_target_size=size_list[0])
             predictions_class.append(outputs_class)
             predictions_mask.append(outputs_mask)
+            if self.use_iou_head:
+                predictions_iou.append(outputs_iou)
 
         for i in range(self.num_layers):
             level_index = i % self.num_feature_levels
@@ -436,15 +444,20 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
                     attn_mask = self.forward_attention_mask(
                         output, resized_features[tuple(size_list[(i + 1) % self.num_feature_levels])])
             else:
-                outputs_class, outputs_mask, attn_mask = self.forward_prediction_heads(
+                outputs_class, outputs_mask, attn_mask, outputs_iou = self.forward_prediction_heads(
                     output, mask_features, attn_mask_target_size=size_list[(i + 1) % self.num_feature_levels])
                 predictions_class.append(outputs_class)
                 predictions_mask.append(outputs_mask)
+                if self.use_iou_head:
+                    predictions_iou.append(outputs_iou)
 
         mask_embeddings = self.mask_embed(self.decoder_norm(output).transpose(0, 1))
         image_regions = None
         if efficient:
-            predictions_class = [self.class_embed(self.decoder_norm(output).transpose(0, 1))]
+            normed_output = self.decoder_norm(output).transpose(0, 1)
+            predictions_class = [self.class_embed(normed_output)]
+            if self.use_iou_head:
+                predictions_iou = [self.iou_embed(normed_output).squeeze(-1)]
             if defer_mask_predictions:
                 # The largest image-attention scale supplies cheap overlap masks.
                 size = max(resized_features, key=lambda size: size[0] * size[1])
@@ -474,9 +487,11 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
             'query_bias_features': mask_features,
             'aux_outputs': self._set_aux_loss(
                 predictions_class if self.mask_classification else None, predictions_mask,
-                query_bias_logits
+                query_bias_logits, predictions_iou if self.use_iou_head else None
             )
         }
+        if self.use_iou_head:
+            out['pred_ious'] = predictions_iou[-1]
         if efficient and defer_mask_predictions:
             out['mask_features'] = mask_features
             out['object_decoder_image_regions'] = image_regions
@@ -493,6 +508,7 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
         decoder_output = decoder_output.transpose(0, 1)
         outputs_class = self.class_embed(decoder_output)
         mask_embed = self.mask_embed(decoder_output)
+        outputs_iou = self.iou_embed(decoder_output).squeeze(-1) if self.use_iou_head else None
         outputs_mask = torch.einsum("bqc,bchw->bqhw", mask_embed, mask_features)
 
         # NOTE: prediction is of higher-resolution
@@ -503,17 +519,21 @@ class MultiScaleMaskedTransformerDecoder(nn.Module):
         attn_mask = (attn_mask.sigmoid().flatten(2).unsqueeze(1).repeat(1, self.num_heads, 1, 1).flatten(0, 1) < 0.5).bool()
         attn_mask = attn_mask.detach()
 
-        return outputs_class, outputs_mask, attn_mask
+        return outputs_class, outputs_mask, attn_mask, outputs_iou
 
     @torch.jit.unused
-    def _set_aux_loss(self, outputs_class, outputs_seg_masks, query_bias_logits):
+    def _set_aux_loss(self, outputs_class, outputs_seg_masks, query_bias_logits, outputs_iou=None):
         # this is a workaround to make torchscript happy, as torchscript
         # doesn't support dictionary with non-homogeneous values, such
         # as a dict having both a Tensor and a list.
         if self.mask_classification:
-            return [
+            aux = [
                 {"pred_logits": a, "pred_masks": b, "query_bias_logits": query_bias_logits}
                 for a, b in zip(outputs_class[:-1], outputs_seg_masks[:-1])
             ]
+            if outputs_iou is not None:
+                for entry, iou in zip(aux, outputs_iou[:-1]):
+                    entry["pred_ious"] = iou
+            return aux
         else:
             return [{"pred_masks": b} for b in outputs_seg_masks[:-1]]

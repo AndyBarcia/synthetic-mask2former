@@ -1,0 +1,10 @@
+_BASE_: maskformer2_R50_bs16_100k_dual_input.yaml
+# Keep the original COCO Mask2Former LR milestones for the 365k run.
+SOLVER:
+  MAX_ITER: 365000
+  STEPS: [327778, 355092]
+TRAINING:
+  RL:
+    MAX_ITER: 365000
+    STEPS: [327778, 355092]
+OUTPUT_DIR: output/coco_R50_bs16_365k_dual_input
